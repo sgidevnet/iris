@@ -2,10 +2,11 @@
 //!
 //! Unix domain socket (Linux/macOS) or TCP localhost (Windows) that drives the
 //! emulator for automated testing. The protocol is newline-delimited JSON,
-//! strict request/response, single client. See `ci_mode_plan.md` in the repo root.
+//! strict request/response on each connection. STORAGE.md describes the commands.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -19,13 +20,9 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::machine::Machine;
-use crate::rex3::Rex3;
-use crate::z85c30::CiSerialBackend;
-
-/// Set at `start_server`; consulted by `quit` so the socket file is cleaned up
-/// before `std::process::exit` (which skips Drop).
-static SOCKET_PATH: Mutex<Option<String>> = Mutex::new(None);
+use crate::workstation::{MachineSlot, Workstation};
+use crate::gfx_display::GfxDisplay;
+use crate::dev::serial_host::CiSerialBackend;
 
 #[derive(Deserialize)]
 struct Request {
@@ -41,13 +38,20 @@ struct Response {
     data: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// Set on an error that is a wait running out, so a client can tell
+    /// "not yet" from "failed" without reading the message.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    timeout: bool,
 }
 
 impl Response {
-    fn ok() -> Self { Self { ok: true, data: None, error: None } }
-    fn data(v: Value) -> Self { Self { ok: true, data: Some(v), error: None } }
+    fn ok() -> Self { Self { ok: true, data: None, error: None, timeout: false } }
+    fn data(v: Value) -> Self { Self { ok: true, data: Some(v), error: None, timeout: false } }
     fn err(msg: impl Into<String>) -> Self {
-        Self { ok: false, data: None, error: Some(msg.into()) }
+        Self { ok: false, data: None, error: Some(msg.into()), timeout: false }
+    }
+    fn timed_out(msg: impl Into<String>) -> Self {
+        Self { timeout: true, ..Self::err(msg) }
     }
 }
 
@@ -55,22 +59,27 @@ impl Response {
 // Server
 // ----------------------------------------------------------------------------
 
-/// Holder for the raw `*mut Machine` passed in from `main`. The pointer is
-/// valid for the process lifetime because `Machine` lives on main's stack.
-/// Mirrors the `SystemController` pattern in `machine.rs`.
-struct MachinePtr(*mut Machine);
-unsafe impl Send for MachinePtr {}
-unsafe impl Sync for MachinePtr {}
-
 pub struct CiServer {
     socket_path: String,
-    machine: Arc<Mutex<MachinePtr>>,
+    /// The machine's shared pointer slot (see `Workstation::machine_slot`):
+    /// the same one the monitor's SystemController uses, nulled when the
+    /// machine is dropped, so a CI command can never reach a freed machine.
+    machine: MachineSlot,
     ci_serial: Arc<CiSerialBackend>,
-    /// Optional in case --headless is also passed (no REX3). Screenshot
+    /// Optional in case the machine has no graphics board. Screenshot
     /// commands return an error in that case.
-    rex3: Option<Arc<Rex3>>,
-    rex3_head1: Option<Arc<Rex3>>,
+    displays: Vec<Arc<dyn GfxDisplay>>,
+    /// In-flight command connections; bounded so long waits cannot exhaust
+    /// threads/file descriptors.
+    connections: AtomicUsize,
 }
+
+/// Concurrent CI connections allowed. Short-lived `iris-ci` commands use one
+/// at a time; agents holding a session open stay well under this.
+const MAX_CI_CONNECTIONS: usize = 32;
+/// A connection that sends nothing for this long is reaped. Long waits are
+/// bounded by their own `wait-serial` timeout, not this read timeout.
+const CI_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 impl Drop for CiServer {
     fn drop(&mut self) {
@@ -83,80 +92,107 @@ fn cleanup_socket_path(path: &str) {
         return;
     }
     #[cfg(unix)]
-    let _ = std::fs::remove_file(path);
+    {
+        let _ = std::fs::remove_file(path);
+        crate::workstation::keep_at_exit(std::path::Path::new(path));
+    }
 }
 
 impl CiServer {
-    fn with_machine<R>(&self, f: impl FnOnce(&mut Machine) -> R) -> R {
-        let mut guard = self.machine.lock();
-        // SAFETY: pointer is valid for process lifetime; this mutex serializes
-        // all Machine accesses from CI command handlers. CPU/peripheral threads
-        // observe state changes only when the methods we call stop them first
-        // (ci_restore/ci_rollback do).
-        let machine = unsafe { &mut *(guard.0) };
-        f(machine)
+    /// Run `f` against the Machine, or fail if it has been dropped. The slot's
+    /// mutex serializes all Machine accesses from CI command handlers.
+    /// CPU/peripheral threads observe state changes only when the methods we
+    /// call stop them first (ci_restore/ci_rollback do).
+    fn with_machine<R>(&self, f: impl FnOnce(&mut dyn Workstation) -> R) -> Result<R, String> {
+        crate::workstation::with_machine_slot(&self.machine, f)
+    }
+
+    /// `with_machine` for a fallible closure, flattening both failures into
+    /// the message the command reports.
+    fn with_machine_result<T, E: std::fmt::Display>(
+        &self,
+        f: impl FnOnce(&mut dyn Workstation) -> Result<T, E>,
+    ) -> Result<T, String> {
+        self.with_machine(f)?.map_err(|e| e.to_string())
     }
 }
 
 /// Bind the control socket, spawn the accept thread, return a handle.
 ///
-/// # Safety
-/// `machine_ptr` must remain valid for the process lifetime. Pass the address
-/// of a `Machine` owned by `main`'s stack (or a heap-pinned Box that `main`
-/// keeps alive).
+/// `machine` must be in its final location (boxed). The server reaches it
+/// only through the machine's shared slot afterwards, so it may be dropped
+/// while the server runs.
 pub fn start_server(
-    machine_ptr: *mut Machine,
+    machine: &mut dyn Workstation,
     socket_path: &str,
 ) -> Result<Arc<CiServer>, String> {
-    // SAFETY: caller guarantees the pointer is valid.
-    let ci_serial = unsafe { (*machine_ptr).get_ci_serial() }
-        .ok_or_else(|| "CI mode: CiSerialBackend not installed on Machine".to_string())?;
-    let rex3 = unsafe { (*machine_ptr).get_rex3() };
-    let rex3_head1 = unsafe { (*machine_ptr).get_rex3_head1() };
+    let ci_serial = machine.get_ci_serial()
+        .ok_or_else(|| "CI mode: CiSerialBackend not installed on the machine".to_string())?;
+    let displays: Vec<_> = (0..).map_while(|n| machine.display(n)).collect();
 
     let path = socket_path.to_string();
-    let server = Arc::new(CiServer {
-        socket_path: path.clone(),
-        machine: Arc::new(Mutex::new(MachinePtr(machine_ptr))),
-        ci_serial,
-        rex3,
-        rex3_head1,
-    });
-
-    *SOCKET_PATH.lock() = Some(path.clone());
-
-    if ci_socket_is_tcp(&path) {
-        start_tcp_server(server.clone(), &path)?;
+    // Bind before the server exists: its drop removes the socket file, and a
+    // path that was refused is not ours to remove.
+    #[cfg(unix)]
+    let unix = if ci_socket_is_tcp(&path) {
+        None
     } else {
-        #[cfg(unix)]
-        start_unix_server(server.clone(), &path)?;
-        #[cfg(not(unix))]
+        Some(
+            crate::dev::serial_host::bind_unix_socket(std::path::Path::new(&path))
+                .map_err(|e| format!("failed to bind {}: {}", path, e))?,
+        )
+    };
+    #[cfg(not(unix))]
+    if !ci_socket_is_tcp(&path) {
         return Err(format!(
             "CI socket path {} requires a Unix domain socket; use host:port on this platform",
             path
         ));
     }
+    let server = Arc::new(CiServer {
+        socket_path: path.clone(),
+        machine: machine.machine_slot(),
+        ci_serial,
+        displays,
+        connections: AtomicUsize::new(0),
+    });
+
+    #[cfg(unix)]
+    if let Some(listener) = unix {
+        // The exit that follows `quit` skips Drop, which removes the file.
+        crate::workstation::remove_at_exit(std::path::Path::new(&path));
+        start_unix_server(server.clone(), &path, listener)?;
+        return Ok(server);
+    }
+    start_tcp_server(server.clone(), &path)?;
 
     Ok(server)
 }
 
 #[cfg(unix)]
-fn start_unix_server(server: Arc<CiServer>, path: &str) -> Result<(), String> {
-    cleanup_socket_path(path);
-    let listener = UnixListener::bind(path)
-        .map_err(|e| format!("failed to bind {}: {}", path, e))?;
+fn start_unix_server(server: Arc<CiServer>, path: &str, listener: UnixListener) -> Result<(), String> {
     eprintln!("iris: --ci control socket listening at {}", path);
     let server_clone = server.clone();
+    let port = crate::ports::register("unix", path, "CI socket");
     thread::Builder::new()
         .name("iris-ci-accept".into())
         .spawn(move || {
+            let _port = port;
             for conn in listener.incoming() {
                 match conn {
                     Ok(stream) => {
+                        if server_clone.connections.fetch_add(1, Ordering::AcqRel) >= MAX_CI_CONNECTIONS {
+                            server_clone.connections.fetch_sub(1, Ordering::AcqRel);
+                            eprintln!("iris-ci-accept: too many connections (max {MAX_CI_CONNECTIONS}); refusing");
+                            continue;
+                        }
                         let s = server_clone.clone();
                         thread::Builder::new()
                             .name("iris-ci-handler".into())
-                            .spawn(move || handle_client(s, stream))
+                            .spawn(move || {
+                                handle_client(s.clone(), stream);
+                                s.connections.fetch_sub(1, Ordering::AcqRel);
+                            })
                             .ok();
                     }
                     Err(e) => eprintln!("iris-ci-accept: {}", e),
@@ -183,17 +219,27 @@ fn start_tcp_server_impl(server: Arc<CiServer>, path: &str) -> Result<(), String
         .map_err(|e| format!("failed to bind TCP CI socket {}: {}", addr, e))?;
     eprintln!("iris: --ci control socket listening at tcp:{}", addr);
     let server_clone = server.clone();
+    let port = crate::ports::register("tcp", &addr, "CI socket");
     thread::Builder::new()
         .name("iris-ci-accept".into())
         .spawn(move || {
+            let _port = port;
             for conn in listener.incoming() {
                 match conn {
                     Ok(stream) => {
                         let _ = stream.set_nodelay(true);
+                        if server_clone.connections.fetch_add(1, Ordering::AcqRel) >= MAX_CI_CONNECTIONS {
+                            server_clone.connections.fetch_sub(1, Ordering::AcqRel);
+                            eprintln!("iris-ci-accept: too many connections (max {MAX_CI_CONNECTIONS}); refusing");
+                            continue;
+                        }
                         let s = server_clone.clone();
                         thread::Builder::new()
                             .name("iris-ci-handler".into())
-                            .spawn(move || handle_client_tcp(s, stream))
+                            .spawn(move || {
+                                handle_client_tcp(s.clone(), stream);
+                                s.connections.fetch_sub(1, Ordering::AcqRel);
+                            })
                             .ok();
                     }
                     Err(e) => eprintln!("iris-ci-accept: {}", e),
@@ -210,9 +256,13 @@ fn handle_client_lines(server: Arc<CiServer>, reader: impl BufRead, mut writer: 
         let trimmed = line.trim();
         if trimmed.is_empty() { continue; }
 
-        let response = match serde_json::from_str::<Request>(trimmed) {
-            Ok(req) => dispatch(&server, &req),
-            Err(e) => Response::err(format!("invalid json: {}", e)),
+        let (response, quit) = match serde_json::from_str::<Request>(trimmed) {
+            Ok(req) => {
+                let response = dispatch(&server, &req);
+                let quit = req.cmd == "quit" && response.ok;
+                (response, quit)
+            }
+            Err(e) => (Response::err(format!("invalid json: {}", e)), false),
         };
 
         let mut out = match serde_json::to_vec(&response) {
@@ -220,12 +270,17 @@ fn handle_client_lines(server: Arc<CiServer>, reader: impl BufRead, mut writer: 
             Err(e) => serde_json::to_vec(&Response::err(format!("encode: {}", e))).unwrap_or_default(),
         };
         out.push(b'\n');
-        if writer.write_all(&out).is_err() { break; }
+        let written = writer.write_all(&out).is_ok();
+        // Exit only once the reply is on the socket. A client that hung up
+        // still asked to quit, so a failed write does not cancel it.
+        if quit { exit_after_quit(&server.machine); }
+        if !written { break; }
     }
 }
 
 #[cfg(unix)]
 fn handle_client(server: Arc<CiServer>, stream: UnixStream) {
+    let _ = stream.set_read_timeout(Some(CI_IDLE_TIMEOUT));
     match stream.try_clone() {
         Ok(writer) => {
             let reader = BufReader::new(stream);
@@ -236,6 +291,7 @@ fn handle_client(server: Arc<CiServer>, stream: UnixStream) {
 }
 
 fn handle_client_tcp(server: Arc<CiServer>, stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(CI_IDLE_TIMEOUT));
     match stream.try_clone() {
         Ok(writer) => {
             let reader = BufReader::new(stream);
@@ -252,8 +308,9 @@ fn handle_client_tcp(server: Arc<CiServer>, stream: TcpStream) {
 fn dispatch(server: &CiServer, req: &Request) -> Response {
     match req.cmd.as_str() {
         "ping" => Response::ok(),
-        "quit" => cmd_quit(),
+        "quit" => cmd_quit(server, &req.args),
         "start" => cmd_start(server),
+        "status" => cmd_status(server),
         "save" => cmd_save(server, &req.args),
         "restore" => cmd_restore(server, &req.args),
         "rollback" => cmd_rollback(server),
@@ -277,16 +334,15 @@ fn dispatch(server: &CiServer, req: &Request) -> Response {
         "rtc-save"      => cmd_rtc_save(server, &req.args),
         "cdrom-eject"   => cmd_cdrom_eject(server, &req.args),
         "cdrom-load"    => cmd_cdrom_load(server, &req.args),
+        "chd-sync"      => cmd_chd_sync(server, &req.args),
         other => Response::err(format!("unknown command: {}", other)),
     }
 }
 
 fn cmd_rtc_save(server: &CiServer, args: &Value) -> Response {
     let explicit_path = args.get("path").and_then(|v| v.as_str()).map(|s| s.to_string());
-    let result = server.with_machine(|m| {
-        let rtc = m.hpc3().rtc();
-        let path = explicit_path.clone().unwrap_or_else(|| rtc.nvram_path().to_string());
-        rtc.save_nvram(&path).map(|_| path)
+    let result = server.with_machine_result(|m| {
+        m.save_nvram(explicit_path.as_deref())
     });
     match result {
         Ok(path) => Response::data(serde_json::json!({ "path": path })),
@@ -294,13 +350,24 @@ fn cmd_rtc_save(server: &CiServer, args: &Value) -> Response {
     }
 }
 
-fn cmd_cdrom_eject(server: &CiServer, args: &Value) -> Response {
-    let id = match args.get("id").and_then(|v| v.as_u64()) {
-        Some(n) => n as usize,
-        None => return Response::err("cdrom-eject: missing 'id' arg"),
+/// The `id` arg as a drive: a slot such as `scsi1/t4`, or the older number.
+fn drive_arg(args: &Value) -> Result<usize, String> {
+    let spec = match args.get("id") {
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+        None => return Err("missing 'id' arg".into()),
     };
-    let result = server.with_machine(|m| {
-        m.hpc3().scsi().eject_disc(id)
+    let profile = crate::machine::emulator_profile().ok_or("no machine")?;
+    crate::topology::drive_id(profile, &spec)
+}
+
+fn cmd_cdrom_eject(server: &CiServer, args: &Value) -> Response {
+    let id = match drive_arg(args) {
+        Ok(id) => id,
+        Err(e) => return Response::err(format!("cdrom-eject: {e}")),
+    };
+    let result = server.with_machine_result(|m| {
+        m.disc_changer().ok_or("no CD-ROM controller")?.eject_disc(id)
     });
     match result {
         Ok(path) => Response::data(serde_json::json!({ "id": id, "new_disc": path })),
@@ -309,16 +376,16 @@ fn cmd_cdrom_eject(server: &CiServer, args: &Value) -> Response {
 }
 
 fn cmd_cdrom_load(server: &CiServer, args: &Value) -> Response {
-    let id = match args.get("id").and_then(|v| v.as_u64()) {
-        Some(n) => n as usize,
-        None => return Response::err("cdrom-load: missing 'id' arg"),
+    let id = match drive_arg(args) {
+        Ok(id) => id,
+        Err(e) => return Response::err(format!("cdrom-load: {e}")),
     };
     let path = match args.get("path").and_then(|v| v.as_str()) {
         Some(p) => p.to_string(),
         None => return Response::err("cdrom-load: missing 'path' arg"),
     };
-    let result = server.with_machine(|m| {
-        m.hpc3().scsi().load_disc(id, path.clone())
+    let result = server.with_machine_result(|m| {
+        m.disc_changer().ok_or("no CD-ROM controller")?.load_disc(id, path.clone())
     });
     match result {
         Ok(loaded) => Response::data(serde_json::json!({ "id": id, "disc": loaded })),
@@ -326,26 +393,94 @@ fn cmd_cdrom_load(server: &CiServer, args: &Value) -> Response {
     }
 }
 
-fn cmd_quit() -> Response {
-    // Schedule process exit after a brief delay so the response flushes.
-    thread::spawn(|| {
-        thread::sleep(Duration::from_millis(50));
-        if let Some(p) = SOCKET_PATH.lock().take() {
-            cleanup_socket_path(&p);
+/// Parse a SCSI target selector: absent, null or "all" mean every disk.
+fn scsi_selector(v: Option<&Value>) -> Result<Option<usize>, String> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) if v.as_str() == Some("all") => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(n) if n < 8 => Ok(Some(n as usize)),
+            _ => Err(format!("bad scsi id {v} (expected 0-7 or \"all\")")),
+        },
+    }
+}
+
+/// Fold pending CHD diffs into their bases. The guest must be stopped: folding
+/// releases the disk backend, so a running IRIX would lose the drive mid-flight.
+fn cmd_chd_sync(server: &CiServer, args: &Value) -> Response {
+    let only = match scsi_selector(args.get("id")) {
+        Ok(v) => v,
+        Err(e) => return Response::err(e),
+    };
+    match server.with_machine(|m| m.cpu_is_running()) {
+        Ok(false) => {}
+        Ok(true) => return Response::err("CPU is running — stop the guest first \
+                              (folding releases the disk backend)"),
+        Err(e) => return Response::err(e),
+    }
+    match server.with_machine_result(|m| m.sync_chd_disks(only, &mut |_, _, _| {}, &|| false)) {
+        Ok(n) => Response::data(serde_json::json!({ "synced": n })),
+        Err(e) => Response::err(e.to_string()),
+    }
+}
+
+fn cmd_quit(server: &CiServer, args: &Value) -> Response {
+    // `sync_chd` present => fold before exiting. Stop the machine first so the
+    // fold is quiesced, mirroring the GUI's "Synchronizing disks…" exit step.
+    let mut synced = serde_json::Value::Null;
+    if args.get("sync_chd").is_some() {
+        let only = match scsi_selector(args.get("sync_chd")) {
+            Ok(v) => v,
+            Err(e) => return Response::err(e),
+        };
+        let r = server.with_machine_result(|m| {
+            m.stop();
+            m.sync_chd_disks(only, &mut |_, _, _| {}, &|| false)
+        });
+        match r {
+            Ok(n) => synced = serde_json::json!(n),
+            Err(e) => return Response::err(format!("chd sync failed: {e}")),
         }
-        // Same escape hatch as the PowerOff handler: library hosts set
-        // IRIS_NO_EXIT_ON_POWEROFF=1 so a `quit` over the CI socket does
-        // not kill the embedder.
-        if std::env::var_os("IRIS_NO_EXIT_ON_POWEROFF").is_none() {
-            std::process::exit(0);
-        }
+    }
+    // The exit below skips Drop, which is where an overlay's sector record
+    // would otherwise be written out. Stop first, so the guest writes nothing
+    // after the flush, and flush before replying, so a client that sees the
+    // reply can already read the disks.
+    let _ = crate::workstation::stop_and_flush_slot(&server.machine, "quit");
+    // The client handler exits through `exit_after_quit` once this reply is
+    // written.
+    Response::data(serde_json::json!({ "synced": synced }))
+}
+
+fn exit_after_quit(machine: &MachineSlot) {
+    // Library hosts set IRIS_NO_EXIT_ON_POWEROFF=1 so a `quit` over the CI
+    // socket does not kill the embedder. `cmd_quit` already stopped and
+    // flushed the machine; this flush is a no-op unless something wrote since.
+    crate::workstation::exit_process("quit", 0, || {
+        let r = crate::workstation::with_machine_slot(machine, |m| m.flush_disks());
+        crate::workstation::flushed(r.unwrap_or(Ok(())), "quit")
     });
-    Response::ok()
 }
 
 fn cmd_start(server: &CiServer) -> Response {
-    server.with_machine(|m| m.cpu_start());
-    Response::ok()
+    // Same path as the monitor's `machine-start`: idempotent, and it brings
+    // peripherals back before releasing the CPU after a stop. A machine that
+    // has not finished `Machine::start` reports `idle` and the harness should
+    // poll `status` first; the CI socket is created after that startup step,
+    // so a connected client normally cannot see `idle`.
+    match server.with_machine_result(|m| m.start_guest()) {
+        Ok(_) => Response::ok(),
+        Err(e) => Response::err(e),
+    }
+}
+
+/// Guest state and monitor readiness, from the same `Workstation::status` the
+/// monitor's `machine-status` prints.
+fn cmd_status(server: &CiServer) -> Response {
+    match server.with_machine(|m| m.status()) {
+        Ok(status) => Response::data(status.to_json()),
+        Err(e) => Response::err(e),
+    }
 }
 
 fn cmd_save(server: &CiServer, args: &Value) -> Response {
@@ -353,7 +488,7 @@ fn cmd_save(server: &CiServer, args: &Value) -> Response {
         Some(n) => n.to_string(),
         None => return Response::err("save: missing 'name' arg"),
     };
-    match server.with_machine(|m| m.save_snapshot(&name)) {
+    match server.with_machine_result(|m| m.save_snapshot(&name)) {
         Ok(()) => Response::ok(),
         Err(e) => Response::err(format!("save failed: {}", e)),
     }
@@ -364,14 +499,14 @@ fn cmd_restore(server: &CiServer, args: &Value) -> Response {
         Some(n) => n.to_string(),
         None => return Response::err("restore: missing 'name' arg"),
     };
-    match server.with_machine(|m| m.ci_restore(&name)) {
+    match server.with_machine_result(|m| m.ci_restore(&name)) {
         Ok(()) => Response::ok(),
         Err(e) => Response::err(format!("restore failed: {}", e)),
     }
 }
 
 fn cmd_rollback(server: &CiServer) -> Response {
-    match server.with_machine(|m| m.ci_rollback()) {
+    match server.with_machine_result(|m| m.ci_rollback()) {
         Ok(()) => Response::ok(),
         Err(e) => Response::err(format!("rollback failed: {}", e)),
     }
@@ -420,12 +555,24 @@ fn cmd_list(_args: &Value) -> Response {
     Response::data(serde_json::json!({ "snapshots": out }))
 }
 
+/// `saves/<name>`, if `name` is one plain directory name. A name that is
+/// absolute, `.` or nested would reach outside the snapshot it names.
+fn snapshot_dir(name: &str) -> Option<std::path::PathBuf> {
+    let mut parts = std::path::Path::new(name).components();
+    match (parts.next(), parts.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Some(std::path::Path::new("saves").join(name)),
+        _ => None,
+    }
+}
+
 fn cmd_info(args: &Value) -> Response {
     let name = match args.get("name").and_then(|v| v.as_str()) {
         Some(n) => n,
         None => return Response::err("info: missing 'name' arg"),
     };
-    let dir = std::path::Path::new("saves").join(name);
+    let Some(dir) = snapshot_dir(name) else {
+        return Response::err("info: invalid name");
+    };
     if !dir.is_dir() {
         return Response::err(format!("info: snapshot '{}' not found", name));
     }
@@ -472,10 +619,9 @@ fn cmd_delete(args: &Value) -> Response {
         Some(n) => n,
         None => return Response::err("delete: missing 'name' arg"),
     };
-    if name.is_empty() || name.contains("..") {
+    let Some(dir) = snapshot_dir(name) else {
         return Response::err("delete: invalid name");
-    }
-    let dir = std::path::Path::new("saves").join(name);
+    };
     if !dir.is_dir() {
         return Response::err(format!("delete: snapshot '{}' not found", name));
     }
@@ -502,43 +648,30 @@ fn cmd_serial_read(server: &CiServer) -> Response {
 
 fn cmd_screenshot(server: &CiServer, args: &Value) -> Response {
     let head = args.get("head").and_then(|v| v.as_u64()).unwrap_or(0);
-    let rex3 = match head {
-        0 => server.rex3.as_ref(),
-        1 => server.rex3_head1.as_ref(),
-        _ => return Response::err("screenshot: head must be 0 or 1"),
-    };
-    let Some(rex3) = rex3 else {
-        return Response::err(format!(
-            "screenshot: REX3 head {} not present (headless or graphics.heads < 2?)",
-            head
-        ));
+    let Some(display) = server.displays.get(head as usize) else {
+        return Response::err(format!("screenshot: display head {head} not present (no graphics board, or the machine has fewer heads)"));
     };
     let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
         return Response::err("screenshot: missing 'path' arg");
     };
 
-    // Snapshot the framebuffer under the screen lock; unlock before the PNG
-    // encode so the refresh thread isn't blocked during disk I/O.
-    let (width, height, rgba_copy) = {
-        let screen = rex3.screen.lock();
-        let w = screen.width;
-        let h = screen.height;
-        let mut out = Vec::with_capacity(w * h);
-        // `rgba` has row stride 2048; copy the visible window.
-        for y in 0..h {
-            let base = y * 2048;
-            out.extend_from_slice(&screen.rgba[base..base + w]);
-        }
-        (w, h, out)
+    // The board composes the next frame into `rgba` (Newport with no
+    // front-end composes in software on its refresh thread). The host
+    // status bar and debug overlay are never in it: this is the guest's
+    // screen.
+    let mut rgba_copy = Vec::new();
+    let fresh = crate::gfx_display::wait_fresh_frame(&**display, std::time::Duration::from_millis(250));
+    let Some((width, height, _)) = crate::gfx_display::copy_frame(&**display, &mut rgba_copy) else {
+        return Response::err("screenshot: the display has no video mode yet");
     };
 
-    // Encode each u32 0xFFRRGGBB as 3 RGB bytes in the order the PNG encoder
-    // expects.
     let mut rgb = Vec::with_capacity(width * height * 3);
+    // `rgba` is 0xAABBGGRR (R in the low byte), the compositors' format;
+    // see disp::save_screenshot.
     for px in &rgba_copy {
-        rgb.push(((px >> 16) & 0xff) as u8);
-        rgb.push(((px >> 8) & 0xff) as u8);
         rgb.push((px & 0xff) as u8);
+        rgb.push(((px >> 8) & 0xff) as u8);
+        rgb.push(((px >> 16) & 0xff) as u8);
     }
 
     let file = match std::fs::File::create(path) {
@@ -562,6 +695,7 @@ fn cmd_screenshot(server: &CiServer, args: &Value) -> Response {
         "head": head,
         "width": width,
         "height": height,
+        "fresh": fresh,
         "bytes": rgb.len() + 100,  // rough
     }))
 }
@@ -578,7 +712,7 @@ fn cmd_wait_serial(server: &CiServer, args: &Value) -> Response {
             let s = String::from_utf8_lossy(&consumed).into_owned();
             Response::data(Value::String(s))
         }
-        None => Response::err(format!("wait-serial: timeout after {}ms waiting for {:?}", timeout_ms, pattern)),
+        None => Response::timed_out(format!("wait-serial: timeout after {}ms waiting for {:?}", timeout_ms, pattern)),
     }
 }
 
@@ -607,7 +741,7 @@ fn cmd_wait_serial(server: &CiServer, args: &Value) -> Response {
 //     (sector-aligned; conv=sync zero-pads the trailing partial sector).
 //
 // Each scratch op briefly stops the machine to quiesce in-flight SCSI I/O
-// (Machine::with_paused). The CPU is restarted only if it was running before
+// (`with_paused` on `dyn Workstation`). The CPU is restarted only if it was running before
 // — a scratch-write issued before the harness `start`s the CPU does not
 // auto-start it.
 // ----------------------------------------------------------------------------
@@ -643,7 +777,7 @@ fn cmd_scratch_write(server: &CiServer, args: &Value) -> Response {
         Err(e) => return Response::err(format!("scratch-write: read {}: {}", host_path.display(), e)),
     };
 
-    let result = server.with_machine(|m| {
+    let result = server.with_machine_result(|m| {
         let scratch = match m.scratch_path() {
             Some(p) => p.to_path_buf(),
             None => return Err("scratch volume not configured (set `scratch = true` on a SCSI device in iris.toml)".to_string()),
@@ -685,7 +819,7 @@ fn cmd_scratch_read(server: &CiServer, args: &Value) -> Response {
     let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
     let length = args.get("length").and_then(|v| v.as_u64());
 
-    let result = server.with_machine(|m| {
+    let result = server.with_machine_result(|m| {
         let scratch = match m.scratch_path() {
             Some(p) => p.to_path_buf(),
             None => return Err("scratch volume not configured (set `scratch = true` on a SCSI device in iris.toml)".to_string()),
@@ -722,7 +856,7 @@ fn cmd_scratch_read(server: &CiServer, args: &Value) -> Response {
 }
 
 fn cmd_scratch_clear(server: &CiServer) -> Response {
-    let result = server.with_machine(|m| {
+    let result = server.with_machine_result(|m| {
         let scratch = match m.scratch_path() {
             Some(p) => p.to_path_buf(),
             None => return Err("scratch volume not configured".to_string()),
@@ -757,7 +891,10 @@ fn cmd_scratch_clear(server: &CiServer) -> Response {
 }
 
 fn cmd_scratch_info(server: &CiServer) -> Response {
-    let path = server.with_machine(|m| m.scratch_path().map(|p| p.to_path_buf()));
+    let path = match server.with_machine(|m| m.scratch_path().map(|p| p.to_path_buf())) {
+        Ok(path) => path,
+        Err(e) => return Response::err(format!("scratch-info: {e}")),
+    };
     let Some(path) = path else {
         return Response::err("scratch-info: scratch volume not configured");
     };
@@ -784,7 +921,9 @@ fn cmd_validate(server: &CiServer, args: &Value) -> Response {
         .and_then(|v| v.as_u64())
         .unwrap_or(1_000_000);
 
-    let report_result = server.with_machine(|m| {
+    let report_result = server.with_machine_result(|m| {
+        let m = m.as_any_mut().downcast_mut::<crate::machine::Machine>()
+            .ok_or("not supported on this machine")?;
         crate::validate::validate_snapshot_determinism(m, &name, n)
     });
 
@@ -829,7 +968,7 @@ fn collect_live_chunks() -> std::io::Result<std::collections::HashSet<crate::chu
             }
             if p.file_name().and_then(|n| n.to_str()) == Some("chunks.bin") {
                 if let Ok(bytes) = std::fs::read(&p) {
-                    if let Ok(m) = postcard::from_bytes::<crate::snapshot::ChunksManifest>(&bytes) {
+                    if let Ok(m) = crate::snapshot::ChunksManifest::from_bytes(&bytes) {
                         for h in m.referenced_hashes() {
                             live.insert(*h);
                         }
@@ -887,12 +1026,9 @@ fn cmd_diff(args: &Value) -> Response {
         Some(s) => s.to_string(),
         None => return Response::err("diff: missing 'b' arg"),
     };
-    if a.is_empty() || a.contains("..") || b.is_empty() || b.contains("..") {
+    let (Some(dir_a), Some(dir_b)) = (snapshot_dir(&a), snapshot_dir(&b)) else {
         return Response::err("diff: invalid name");
-    }
-
-    let dir_a = std::path::PathBuf::from("saves").join(&a);
-    let dir_b = std::path::PathBuf::from("saves").join(&b);
+    };
     if !dir_a.is_dir() {
         return Response::err(format!("diff: snapshot '{}' not found", a));
     }
@@ -915,8 +1051,8 @@ fn cmd_diff(args: &Value) -> Response {
     let mut devices_changed: Vec<&'static str> = Vec::new();
     let mut devices_unchanged: Vec<&'static str> = Vec::new();
     for &base in &device_bases {
-        let va = snap_a.read_state(base, sv_a).ok();
-        let vb = snap_b.read_state(base, sv_b).ok();
+        let va = snap_a.read_state(base).ok();
+        let vb = snap_b.read_state(base).ok();
         match (va, vb) {
             (Some(va), Some(vb)) => {
                 if va == vb { devices_unchanged.push(base); }
@@ -926,8 +1062,8 @@ fn cmd_diff(args: &Value) -> Response {
         }
     }
     // REX3 separately because it's optional.
-    let rex_a = snap_a.read_state("rex3", sv_a).ok();
-    let rex_b = snap_b.read_state("rex3", sv_b).ok();
+    let rex_a = snap_a.read_state("rex3").ok();
+    let rex_b = snap_b.read_state("rex3").ok();
     let rex3_changed = match (rex_a, rex_b) {
         (Some(va), Some(vb)) => Some(va != vb),
         (None, None)         => None,
@@ -1153,5 +1289,30 @@ fn cmd_push(args: &Value) -> Response {
             "bytes_transferred": report.bytes_transferred,
         })),
         Err(e) => Response::err(format!("push: {}", e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A snapshot name is one directory under `saves/`: an absolute path,
+    /// `.` or a nested path names something else, and `delete` would remove it.
+    #[test]
+    fn delete_takes_only_a_snapshot_name() {
+        let dir = crate::test_temp::TempPath::dir("ci-delete");
+        std::fs::write(dir.join("keep"), b"1").unwrap();
+        for name in [dir.to_str().unwrap(), ".", "a/b"] {
+            let r = cmd_delete(&serde_json::json!({ "name": name }));
+            assert!(!r.ok, "{name} refused");
+        }
+        assert!(dir.join("keep").exists());
+    }
+
+    #[test]
+    fn only_a_wait_that_ran_out_says_timeout() {
+        let wire = |r: Response| serde_json::to_value(r).unwrap();
+        assert_eq!(wire(Response::err("x")), serde_json::json!({"ok": false, "error": "x"}));
+        assert_eq!(wire(Response::timed_out("x")), serde_json::json!({"ok": false, "error": "x", "timeout": true}));
     }
 }

@@ -2,7 +2,7 @@
 # Emit a build manifest: every crate version that went into a specific build,
 # plus the toolchain and git state that produced it.
 #
-# Why: Cargo.lock is gitignored (see rules/build/dependency-upgrade-gotchas.md),
+# Why: Cargo.lock is gitignored (see clanker/build/dependency-upgrade-gotchas.md),
 # so every CI run re-resolves the whole graph from scratch. A build that was
 # green yesterday can go red today because a transitive crate five levels down
 # shipped a new minor — and nothing in the diff shows it. Shipping this file
@@ -11,7 +11,7 @@
 # Usage — pass the SAME cargo selection flags the build used, after `--`:
 #
 #   ./scripts/build-manifest.sh -o dist/manifest.txt -- -p iris-gui --features premiere,pcap
-#   ./scripts/build-manifest.sh -o dist/manifest.txt -- --features lightning,rex-jit,chd
+#   ./scripts/build-manifest.sh -o dist/manifest.txt -- --features lightning,rex-jit
 #   ./scripts/build-manifest.sh                        # defaults: root pkg, default features, stdout
 #
 # Run it AFTER the build, in the same job, on the same machine. It reads the
