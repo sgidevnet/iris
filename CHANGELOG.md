@@ -15,7 +15,10 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Unreleased
 
+### 0.1.0-sgidevnet.4 - 2026-12-02
+
 - Synchronize with `techomancer/iris` through `00124b26` (2026-12-01).
+- Worker snapshots use schema 11; recapture snapshots made by the previous fork release.
 
 ### 0.1.0-sgidevnet.3 - 2026-08-15
 
