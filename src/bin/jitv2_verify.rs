@@ -1,4 +1,4 @@
-//! JIT v2 trace verifier: replays a `src/trace.rs`-format execution trace
+//! JIT v2 trace verifier: replays a `src/cpu/trace.rs`-format execution trace
 //! (captured live via the `trace start <path>` monitor command in a
 //! `developer` build) offline, compiling each recorded instruction through
 //! `Codegen` and diffing the result against what the interpreter actually
@@ -14,7 +14,7 @@
 //! pre-state. No double-execution, no risk of re-firing device side effects.
 //!
 //! `MipsCore`'s FPU status hooks and `handle_exception_fn` are wired to real,
-//! standalone logic (`iris::platform::*`, `iris::mips_core::deliver_exception`
+//! standalone logic (`iris::platform::*`, `iris::cpu::mips_core::deliver_exception`
 //! — see their trampolines below) rather than left panicking or stubbed to a
 //! no-op, so instructions that raise real exceptions (integer overflow,
 //! FCSR-enabled traps, CTC1 rounding-mode changes) get verified too, not just
@@ -38,42 +38,89 @@
 //!   reconstructible from the trace alone). Reported separately from
 //!   register-content mismatches since it's not necessarily a bug.
 //!
-//! Usage: jitv2_verify <trace_file> [--limit N] [--verbose]
+//! Usage: jitv2-verify <trace_file> [--limit N] [--verbose]
 
 use std::path::PathBuf;
 
-use iris::jitv2::analyzer::{classify, Analyzer, Classify};
-use iris::jitv2::codegen::Codegen;
-use iris::jitv2::{JitFn, ENTRIES_PER_PAGE};
-use iris::mips_core::MipsCore;
-use iris::trace::{CoreState, TraceReader, TraceRecord};
+use iris::cpu::jitv2::analyzer::{classify, Analyzer, Classify};
+use iris::cpu::jitv2::codegen::Codegen;
+use iris::cpu::jitv2::{JitFn, ENTRIES_PER_PAGE};
+use iris::cpu::mips_core::MipsCore;
+use iris::cpu::trace::{CoreState, TraceReader, TraceRecord};
 
-/// `MipsCore`'s FPU status hooks (`fpu_get_status_fn`/`fpu_clear_status_fn`/
-/// `fpu_set_mode_fn`) are pure host-arch functions with no executor
-/// dependency (see `mips_exec.rs`'s own `jit_fpu_*` trampolines, which these
-/// mirror exactly) — safe to wire up directly here without a real
-/// `MipsExecutor`. `MipsCore::new()` otherwise leaves them at
-/// panic-on-call placeholders, since compiled code isn't supposed to run
-/// before `MipsExecutor::install_jit_hooks` in the real emulator.
-unsafe extern "C" fn verify_fpu_get_status(_ctx: *mut core::ffi::c_void) -> u32 {
-    iris::platform::get_fpu_status()
+/// The ISA level this offline tool analyses at.
+///
+/// It has no CPU to ask — it replays a recorded trace — so it takes the
+/// process-wide default, which the `mips4` cargo feature seeds. A trace from
+/// a MIPS IV guest should be verified with a `mips4` build.
+fn isa_mips4() -> bool {
+    iris::cpu::jitv2::isa::mips4_enabled()
 }
-unsafe extern "C" fn verify_fpu_clear_status(_ctx: *mut core::ffi::c_void) {
-    iris::platform::clear_fpu_status()
-}
+
+/// `MipsCore`'s FPU rounding-mode hook (`fpu_set_mode_fn`) is a pure
+/// host-arch function with no executor dependency (see `mips_exec.rs`'s own
+/// `jit_fpu_set_mode` trampoline, which this mirrors exactly) — safe to wire
+/// up directly here without a real `MipsExecutor`. `MipsCore::new()`
+/// otherwise leaves it at a panic-on-call placeholder, since compiled code
+/// isn't supposed to run before `MipsExecutor::install_jit_hooks` in the
+/// real emulator. (FP arithmetic's exception flags are computed from
+/// operand/result bit patterns in the compiled IR itself now, not read from
+/// the host FPU, so there's no corresponding status hook left to wire.)
 unsafe extern "C" fn verify_fpu_set_mode(_ctx: *mut core::ffi::c_void, rm: u32) {
     iris::platform::set_fpu_mode(rm as u8)
 }
 
+/// Stand-in for `MipsExecutor` in this tool, which has no real executor:
+/// a struct whose *first field is `core`*, so it has the same shape every
+/// JIT->Rust hook now assumes — arg 0 is the `*mut MipsCore` compiled code
+/// was entered with, and a hook needing its container recovers it with
+/// `container_of` (`mips_exec::exec_from_core` in the real emulator,
+/// `VerifyCtx::from_core` here).
+///
+/// Today no hook this tool installs actually needs the container
+/// (`verify_handle_exception` wants only the `MipsCore` it was handed, and
+/// `verify_fpu_set_mode` ignores its argument entirely), so this exists to
+/// keep the *shape* honest rather than to carry state: a `MipsCore` reached
+/// through compiled code is always the `core` field of some containing
+/// context, and this tool is no longer the one exception to that rule. Give
+/// it real fields if a future hook here needs them.
+///
+/// `repr(C)` is not required — `from_core` asks the compiler for the layout
+/// it chose via `offset_of!`, exactly like `exec_from_core` — but the whole
+/// point is that `core` is field 0, so state it plainly.
+struct VerifyCtx {
+    core: MipsCore,
+}
+
+impl VerifyCtx {
+    fn new(core: MipsCore) -> Self {
+        Self { core }
+    }
+
+    /// `container_of(core, VerifyCtx, core)` — the local twin of
+    /// `mips_exec::exec_from_core`.
+    ///
+    /// # Safety
+    /// `core` must point at the `core` field of a live `VerifyCtx`.
+    #[allow(dead_code)] // no hook needs the container yet; see the struct doc
+    unsafe fn from_core(core: *mut core::ffi::c_void) -> *mut VerifyCtx {
+        unsafe {
+            core.cast::<u8>()
+                .sub(std::mem::offset_of!(VerifyCtx, core))
+                .cast::<VerifyCtx>()
+        }
+    }
+}
+
 /// Deliver the exception's architectural effect via
-/// `iris::mips_core::deliver_exception` — the same logic
+/// `iris::cpu::mips_core::deliver_exception` — the same logic
 /// `MipsExecutor::handle_exception` uses, extracted so it's callable without
 /// a real executor (§4.2 single-implementation delivery: one implementation,
-/// both the interpreter and this tool call it). `ctx` here is `core`'s own
-/// address (set by the caller right before the JIT call, mirroring
-/// `mips_exec.rs`'s `jit_handle_exception<T,C>` reinterpreting the same
-/// field as `*mut MipsExecutor<T, C>` when a real executor exists) — safe to
-/// reinterpret back to `*mut MipsCore` because that's exactly what it is.
+/// both the interpreter and this tool call it). `ctx` is the `*mut MipsCore`
+/// the JitFn was entered with — the uniform arg 0 of every JIT->Rust hook
+/// (`mips_exec.rs`'s `jit_handle_exception<T,C>` receives the identical
+/// pointer and recovers its executor from it with `exec_from_core`; this
+/// one needs nothing but the core itself, so it just casts).
 ///
 /// `deliver_exception` reads `core.in_delay_slot` directly (one field, no
 /// separate JIT-only copy) — `seed_core` sets it from `CoreState::in_delay_slot`,
@@ -81,8 +128,10 @@ unsafe extern "C" fn verify_fpu_set_mode(_ctx: *mut core::ffi::c_void, rm: u32) 
 /// `MipsCore::in_delay_slot` at the same point every other field is
 /// snapshotted, so this is the real recorded value, not a default guess.
 unsafe extern "C" fn verify_handle_exception(ctx: *mut core::ffi::c_void, status: u32) -> u32 {
-    let core = unsafe { &mut *(ctx as *mut MipsCore) };
-    iris::mips_core::deliver_exception(core, status);
+    // Arg 0 is biased by compiled code; `core_from_arg` is the one place that
+    // contract is undone. Never dereference a callout's `ctx` without it.
+    let core = unsafe { &mut *iris::cpu::mips_exec::core_from_arg(ctx) };
+    iris::cpu::mips_core::deliver_exception(core, status);
     status
 }
 
@@ -90,7 +139,7 @@ unsafe extern "C" fn verify_handle_exception(ctx: *mut core::ffi::c_void, status
 /// entirely (see module doc). Opcode-based, deliberately not routed through
 /// `lookup_semantics` (that would also match plenty of non-memory ops).
 fn touches_memory(raw: u32) -> bool {
-    use iris::mips_isa::*;
+    use iris::cpu::mips_isa::*;
     let op = (raw >> 26) & 0x3F;
     matches!(
         op,
@@ -124,12 +173,10 @@ fn seed_core(state: &CoreState) -> MipsCore {
     core.fpu_fexr = state.fpu_fexr;
     core.fpu_fenr = state.fpu_fenr;
     core.in_delay_slot = state.in_delay_slot;
-    // jit_ctx is set by the caller once core has its final, stable address
-    // (needed by verify_handle_exception, which reinterprets it back to
-    // *mut MipsCore) — the FPU hooks below ignore ctx entirely, so leaving
-    // it briefly unset here (until the caller assigns it) is harmless.
-    core.fpu_get_status_fn = verify_fpu_get_status;
-    core.fpu_clear_status_fn = verify_fpu_clear_status;
+    // No context pointer to install: both hooks below take the `*mut MipsCore`
+    // compiled code is entered with as arg 0, like every other JIT->Rust hook
+    // (see `VerifyCtx`). Nothing here captures an address, so `core` is free
+    // to be moved into its `VerifyCtx` after this returns.
     core.fpu_set_mode_fn = verify_fpu_set_mode;
     core.handle_exception_fn = verify_handle_exception;
     core
@@ -166,7 +213,7 @@ fn parse_args() -> Args {
         }
     }
     let trace_path = trace_path.unwrap_or_else(|| {
-        eprintln!("Usage: jitv2_verify <trace_file> [--skip N] [--limit N] [--verbose] [--chain N]");
+        eprintln!("Usage: jitv2-verify <trace_file> [--skip N] [--limit N] [--verbose] [--chain N]");
         std::process::exit(2);
     });
     Args { trace_path, limit, skip, verbose, chain }
@@ -230,7 +277,7 @@ fn main() {
     } else {
         run_chain(&args.trace_path, args.skip, args.limit, args.verbose, args.chain)
     }.unwrap_or_else(|e| {
-        eprintln!("jitv2_verify: {}", e);
+        eprintln!("jitv2-verify: {}", e);
         std::process::exit(1);
     });
 
@@ -295,7 +342,7 @@ fn run(trace_path: &std::path::Path, skip: u64, limit: Option<u64>, verbose: boo
 
         let word = ((rec.pc & 0xFFF) / 4) as u16;
         let page_base = (rec.pc & !0xFFFu64) as u32;
-        let class = classify(rec.raw, word, page_base);
+        let class = classify(rec.raw, word, page_base, isa_mips4());
         // RegJump (JR/JALR) has the same "mandatory inline delay slot, one
         // compiled unit covering both records" shape as Branch/Jump (its
         // target just isn't statically known — emit_regjump still always
@@ -353,7 +400,7 @@ fn run(trace_path: &std::path::Path, skip: u64, limit: Option<u64>, verbose: boo
             }
         }
 
-        let fr1 = (rec.state.cp0_status & iris::mips_core::STATUS_FR) != 0;
+        let fr1 = (rec.state.cp0_status & iris::cpu::mips_core::STATUS_FR) != 0;
         let slot_raw_key = if is_branch_or_jump { Some(rec_next.raw) } else { None };
         let cache_key = (rec.raw, slot_raw_key, word, page_base, fr1);
 
@@ -387,15 +434,12 @@ fn run(trace_path: &std::path::Path, skip: u64, limit: Option<u64>, verbose: boo
             continue;
         };
 
-        let mut core = seed_core(&rec.state);
-        // jit_ctx must be core's own address so verify_handle_exception can
-        // reinterpret it back to *mut MipsCore (mirrors mips_exec.rs's
-        // jit_handle_exception<T,C>, which reinterprets the same field as
-        // *mut MipsExecutor<T,C> — here there's no executor, just the core
-        // itself). Set right before the call since this is core's final,
-        // stable address for the duration of the call.
-        core.jit_ctx = &mut core as *mut MipsCore as *mut core::ffi::c_void;
-        let status = unsafe { jit_fn(&mut core as *mut MipsCore) };
+        // Run the compiled function against `core` in its container, so the
+        // pointer it gets is a real `VerifyCtx::core` — the same shape
+        // `exec_from_core` assumes of `MipsExecutor::core` in the emulator.
+        let mut ctx = VerifyCtx::new(seed_core(&rec.state));
+        let status = unsafe { jit_fn(&mut ctx.core as *mut MipsCore) };
+        let core = &mut ctx.core;
 
         if core.pc != expected_post.pc {
             stats.skipped_control_flow_diverged += 1;
@@ -427,15 +471,19 @@ fn run(trace_path: &std::path::Path, skip: u64, limit: Option<u64>, verbose: boo
     Ok(stats)
 }
 
-/// Any word whose top 6 bits are `OP_COP0` (rest zero — decodes as `MFC0
-/// r0, $0`) unconditionally classifies `Excluded` (`analyzer::classify`),
-/// regardless of the specific COP0 sub-opcode. Used by `run_chain` to
-/// "poison" a branch's untaken arm inside a multi-instruction chain: the
-/// analyzer refuses to walk into an excluded word, so that edge always
-/// bails instead of accidentally reading whatever stale/zero content
-/// happens to sit at that word in the synthetic page buffer as if it were
-/// real code the trace never actually validated.
-const POISON_WORD: u32 = iris::mips_isa::OP_COP0 << 26;
+/// `JIT_REGION_BOUNDARY_SENTINEL` classifies `RegionBoundary`, which `visit`
+/// declines before it considers interpreter-fallback admission — never
+/// visited, never a fallback head. Used by `run_chain` to "poison" a branch's
+/// untaken arm inside a multi-instruction chain, so that edge always bails
+/// instead of accidentally reading whatever stale/zero content happens to sit
+/// at that word in the synthetic page buffer as if it were real code the
+/// trace never actually validated.
+///
+/// Was `OP_COP0 << 26` (`MFC0 r0, $0`), which relied on COP0 classifying
+/// `Excluded` and `Excluded` being unwalkable. With `j2 fallback on` an
+/// excluded word is admitted as a fallback head instead, so the poison
+/// stopped poisoning.
+const POISON_WORD: u32 = iris::cpu::mips_isa::JIT_REGION_BOUNDARY_SENTINEL;
 
 /// Multi-instruction chain mode (`--chain N`): instead of verifying one
 /// instruction (or one branch+slot unit) per compiled region, attempt to
@@ -451,7 +499,7 @@ const POISON_WORD: u32 = iris::mips_isa::OP_COP0 << 26;
 /// actually taken — so the *other* arm's word (if it lands in-page and
 /// isn't otherwise part of the chain) is overwritten with [`POISON_WORD`]
 /// in the synthetic page buffer before compiling. The analyzer then bails
-/// on that edge (`Classify::Excluded`) instead of either matching by luck
+/// on that edge (`Classify::RegionBoundary`) instead of either matching by luck
 /// or wandering into zero-filled/stale memory as if it were reachable real
 /// code — the compiled region's *shape* is forced to match the trace's
 /// actual path, not just its entry point.
@@ -533,7 +581,7 @@ fn run_chain(trace_path: &std::path::Path, skip: u64, limit: Option<u64>, verbos
 
             let word = ((rec.pc & 0xFFF) / 4) as u16;
             let page_base = (rec.pc & !0xFFFu64) as u32;
-            let class = classify(rec.raw, word, page_base);
+            let class = classify(rec.raw, word, page_base, isa_mips4());
             let is_bj = matches!(class, Classify::Branch { .. } | Classify::Jump { .. } | Classify::RegJump);
 
             if touches_memory(rec.raw) || class == Classify::Excluded {
@@ -627,7 +675,7 @@ fn run_chain(trace_path: &std::path::Path, skip: u64, limit: Option<u64>, verbos
             if !last_is_bj { break; } // only a branch/jump/regjump has an extension point to resolve
             let last_word = ((last_rec.pc & 0xFFF) / 4) as u16;
             let last_page_base = (last_rec.pc & !0xFFFu64) as u32;
-            let last_class = classify(last_rec.raw, last_word, last_page_base);
+            let last_class = classify(last_rec.raw, last_word, last_page_base, isa_mips4());
             if matches!(last_class, Classify::RegJump) { break; }
 
             fill(&mut buf, &mut reader, consumed + 1)?;
@@ -640,7 +688,7 @@ fn run_chain(trace_path: &std::path::Path, skip: u64, limit: Option<u64>, verbos
             }
             let next_word = ((next_head.pc & 0xFFF) / 4) as u16;
             let next_page_base = (next_head.pc & !0xFFFu64) as u32;
-            let next_class = classify(next_head.raw, next_word, next_page_base);
+            let next_class = classify(next_head.raw, next_word, next_page_base, isa_mips4());
             if touches_memory(next_head.raw) || next_class == Classify::Excluded {
                 // Same rule as the initial build loop above: an Excluded
                 // word can never actually be a head in the real compiled
@@ -670,7 +718,7 @@ fn run_chain(trace_path: &std::path::Path, skip: u64, limit: Option<u64>, verbos
 
         let entry_word = ((heads[0].0.pc & 0xFFF) / 4) as u16;
         let page_base = page_base_of(heads[0].0.pc);
-        let fr1 = (heads[0].0.state.cp0_status & iris::mips_core::STATUS_FR) != 0;
+        let fr1 = (heads[0].0.state.cp0_status & iris::cpu::mips_core::STATUS_FR) != 0;
 
         // Cache key: every raw word that determines page_words' content, in
         // order (head, its slot if any, next head, ...) — two chains with
@@ -713,9 +761,11 @@ fn run_chain(trace_path: &std::path::Path, skip: u64, limit: Option<u64>, verbos
         };
         let expected_post = expected_rec.state;
 
-        let mut core = seed_core(&heads[0].0.state);
-        core.jit_ctx = &mut core as *mut MipsCore as *mut core::ffi::c_void;
-        let status = unsafe { jit_fn(&mut core as *mut MipsCore) };
+        // Same as the single-instruction path above: run against the core
+        // inside its `VerifyCtx` container.
+        let mut ctx = VerifyCtx::new(seed_core(&heads[0].0.state));
+        let status = unsafe { jit_fn(&mut ctx.core as *mut MipsCore) };
+        let core = &mut ctx.core;
 
         *stats.chain_len_histogram.entry(heads.len()).or_insert(0) += 1;
 
@@ -831,7 +881,7 @@ fn build_chain_page_words(heads: &[(TraceRecord, bool, Option<TraceRecord>)], pa
         let (rec, is_bj, _) = heads[i];
         if !is_bj { continue; }
         let word = ((rec.pc & 0xFFF) / 4) as u16;
-        let class = classify(rec.raw, word, page_base);
+        let class = classify(rec.raw, word, page_base, isa_mips4());
         let taken_word = branch_or_jump_taken_word(class, rec.raw, word);
         let not_taken_word = word + 2; // past the slot, same for Branch and Jump/regjump-shaped entries
         let actual_next_word = ((heads[i + 1].0.pc & 0xFFF) / 4) as u16;
@@ -883,7 +933,7 @@ fn branch_or_jump_taken_word(class: Classify, _raw: u32, _word: u16) -> Option<u
 /// word already in `heads`. If so, `analyzer::visit`'s "already visited,
 /// continue into compiled code" fast path would wire a genuine Cranelift
 /// back-edge there (§2.2/§3.1 "loops stay native" —
-/// rules/jitv2/codegen-gotchas.md's self-loop section) — the compiled
+/// clanker/jitv2/codegen-gotchas.md's self-loop section) — the compiled
 /// function would then run that loop to convergence natively inside one
 /// call, silently advancing far more architectural state than the single
 /// trace record a chain attempt's comparison point represents. Checked at
@@ -976,8 +1026,8 @@ fn diff_state(got: &CoreState, want: &CoreState) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iris::mips_isa::{FUNCT_JR, OP_ADDIU, OP_BEQ, OP_BNE, OP_LW, OP_SPECIAL};
-    use iris::trace::TraceWriter;
+    use iris::cpu::mips_isa::{FUNCT_JR, OP_ADDIU, OP_BEQ, OP_BNE, OP_LW, OP_SPECIAL};
+    use iris::cpu::trace::TraceWriter;
 
     fn i_type(op: u32, rs: u32, rt: u32, imm: u16) -> u32 {
         (op << 26) | (rs << 21) | (rt << 16) | (imm as u32)
@@ -1366,7 +1416,7 @@ mod tests {
         assert!(non_empty);
         assert_eq!(
             walked[word as usize].taken_exit,
-            Some(iris::jitv2::analyzer::StopReason::Excluded),
+            Some(iris::cpu::jitv2::analyzer::StopReason::Excluded),
             "the branch's taken arm must bail on the poisoned word, not silently walk into it"
         );
     }
@@ -1395,7 +1445,7 @@ mod tests {
         assert!(non_empty);
         assert_eq!(
             walked[word as usize].fallthrough_exit,
-            Some(iris::jitv2::analyzer::StopReason::Excluded),
+            Some(iris::cpu::jitv2::analyzer::StopReason::Excluded),
             "a Sequential tail's fallthrough must bail on the poisoned word regardless of remaining budget"
         );
     }
@@ -1476,7 +1526,7 @@ mod tests {
         // Excluded. The interpreter dispatches it for real (its own
         // architectural effect isn't this test's concern), producing
         // whatever state the *next* record after it reflects.
-        let mfc0_raw = (iris::mips_isa::OP_COP0 << 26) | (0 << 21) | (3 << 16); // rs=0 (MFC0), rt=3
+        let mfc0_raw = (iris::cpu::mips_isa::OP_COP0 << 26) | (0 << 21) | (3 << 16); // rs=0 (MFC0), rt=3
         w.push(&TraceRecord::new(pc0 + 8, mfc0_raw, s)).unwrap();
         s.gpr[3] = 0xDEAD; // whatever the real CP0 register read produced
         s.pc = pc0 + 12;
@@ -1499,7 +1549,7 @@ mod tests {
         // both as chain heads would give the analyzer's walk a genuine
         // Cranelift back-edge from the branch's taken arm straight into
         // the ADDI's already-visited block ("loops stay native" —
-        // rules/jitv2/codegen-gotchas.md's self-loop section) — the
+        // clanker/jitv2/codegen-gotchas.md's self-loop section) — the
         // compiled function would then run to convergence natively in one
         // call while this attempt's comparison point still assumed a
         // single trace-record step, producing a false "control flow

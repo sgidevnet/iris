@@ -1,0 +1,39 @@
+# The emulated CPU is a runtime flag now, not a cargo feature
+
+`--cpu r4400|r5000|r10000` selects the model at construction. All three are
+compiled into every build as separate monomorphisations. The `r5k` and
+`mips4` Cargo features were removed on 2026-10-01.
+
+`src/machine.rs:752` dispatches `build_cpu!(R4400Cache)` / `build_cpu!(R5000Cache)`
+from `cfg.machine.cpu`, and MIPS IV availability rides along with it — `C::MIPS4`
+is an associated const on that type parameter (`R4400Cache::MIPS4 == false`,
+`R5000Cache::MIPS4 == true`, asserted in `src/cpu/mips_exec_test.rs:212`). So
+`--cpu r5000` really does get MIPS IV, and `--cpu r4400` really does raise
+Reserved Instruction on it. No rebuild, no feature flag.
+
+## One build per engine
+
+`tests/cpu_tests.rs` and `tests/bench_accuracy.rs` run every CPU on the one
+build their `cargo test` made; only the JIT engine needs a second build
+(`--features jitv2`). For a plain R4400-vs-R5000 comparison by hand, one
+binary and two runs is enough:
+
+```sh
+run/run-local.sh build/cputest.elf --cpu r4400
+run/run-local.sh build/cputest.elf --cpu r5000
+```
+
+That also matters for a hardware diff, where both cells must come from the same
+guest ELF — see
+[running-cpu-tests-on-real-hardware.md](../testing/running-cpu-tests-on-real-hardware.md).
+
+## Startup logging
+
+`src/main.rs` applies `--log` (or `[debug] log`) before `Machine::new`: the
+devlog state is a static, so there is no initialization order to get wrong. It
+adds a stderr sink and turns on the named trace points. Devlog output requires a `developer` build; ordinary `log` warnings use the
+CLI's `env_logger` backend.
+
+Use the monitor instead (`Monitor listening on 127.0.0.1:8888`): `log scsi on`,
+`scsi regs`. `scsi regs` in particular is how the WD33C93A constants
+in `cpu-tests/harness/scsilog.c` were derived from the PROM's own driver.

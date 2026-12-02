@@ -51,11 +51,6 @@ if (-not (Test-Path $Config)) { throw "Missing $Config" }
 if (-not (Test-Path "target\release\iris.exe")) { throw "Build iris first" }
 if (-not (Test-Path "target\release\iris-ci.exe")) { throw "Build iris-ci first" }
 
-$env:IRIS_JIT = "1"
-$env:IRIS_JIT_PROBE = "500"
-$env:IRIS_JIT_PROBE_MIN = "100"
-$env:IRIS_JIT_MAX_TIER = "2"
-
 $logOut = Join-Path $env:TEMP "iris-smoke-out.log"
 $logErr = Join-Path $env:TEMP "iris-smoke-err.log"
 Write-Host "Starting iris (logs: $logOut)..."
@@ -85,8 +80,8 @@ try {
     Write-Host "`n--- monitor: perf snapshot ---" -ForegroundColor Yellow
     Send-Monitor "perf snapshot" | Write-Host
 
-    Write-Host "`n--- monitor: hal2 status ---" -ForegroundColor Yellow
-    Send-Monitor "hal2 status" | Write-Host
+    Write-Host "`n--- monitor: audio status ---" -ForegroundColor Yellow
+    Send-Monitor "audio status" | Write-Host
 
     Write-Host "`n(note: headless CI skips REX3; use premiere CLI/GUI for rex jit status)" -ForegroundColor DarkGray
 

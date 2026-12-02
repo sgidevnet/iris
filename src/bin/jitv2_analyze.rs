@@ -4,13 +4,13 @@
 //! measurements the design doc calls for (§9): region-size histogram,
 //! exclusion-reason counts, 0xFFC hit rate.
 //!
-//! Usage: jitv2_analyze [corpus_dir]   (default: jitv2_corpus)
+//! Usage: `jitv2-analyze [corpus_dir]` (default: `jitv2_corpus`)
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use iris::jitv2::analyzer::{instrs_linear, Analyzer, StopReason};
-use iris::jitv2::ENTRIES_PER_PAGE;
+use iris::cpu::jitv2::analyzer::{instrs_linear, Analyzer, StopReason};
+use iris::cpu::jitv2::ENTRIES_PER_PAGE;
 
 /// Parsed from a corpus filename `pfn_<pfn:08x>_off_<offset:04x>.bin`
 /// (`jitv2/comp.rs::corpus_path`).
@@ -74,7 +74,7 @@ fn main() {
     let read_dir = match std::fs::read_dir(corpus_dir) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("jitv2_analyze: cannot read corpus dir '{}': {}", corpus_dir, e);
+            eprintln!("jitv2-analyze: cannot read corpus dir '{}': {}", corpus_dir, e);
             std::process::exit(1);
         }
     };
@@ -89,7 +89,7 @@ fn main() {
         }
     }
 
-    eprintln!("jitv2_analyze: {} corpus entries found in '{}'", entries.len(), corpus_dir);
+    eprintln!("jitv2-analyze: {} corpus entries found in '{}'", entries.len(), corpus_dir);
 
     let mut stats = Stats::default();
     // One Analyzer, reused across every corpus entry — its scratch buffer is
@@ -101,14 +101,14 @@ fn main() {
         let page = match load_page(&entry.path) {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("jitv2_analyze: failed to read {}: {}", entry.path.display(), e);
+                eprintln!("jitv2-analyze: failed to read {}: {}", entry.path.display(), e);
                 stats.files_failed += 1;
                 continue;
             }
         };
 
         let entry_word = entry.offset / 4;
-        let page_base = entry.pfn.wrapping_mul(iris::jitv2::PAGE_SIZE);
+        let page_base = entry.pfn.wrapping_mul(iris::cpu::jitv2::PAGE_SIZE);
         let (result, non_empty) = analyzer.walk(&page, entry_word, page_base);
 
         stats.files_walked += 1;
