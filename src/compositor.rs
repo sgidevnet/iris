@@ -1,5 +1,6 @@
+use crate::dev::ng1::rex3::Rex3;
+use crate::dev::ng1::rex3_dirty::DamageRect;
 use glow::HasContext;
-use crate::rex3::Rex3;
 
 /// All source data needed to composite one display frame.
 /// Borrowed from Rex3Screen's cached copies — no allocations per frame.
@@ -8,6 +9,10 @@ pub struct CompositorSource<'a> {
     pub fb_rgb:           &'a [u32],
     /// REX3 auxiliary planes (overlay/popup/CID), same dimensions
     pub fb_aux:           &'a [u32],
+    /// Physical framebuffer rectangles refreshed in `fb_rgb` for this frame.
+    pub(crate) fb_rgb_damage: &'a [DamageRect],
+    /// Physical framebuffer rectangles refreshed in `fb_aux` for this frame.
+    pub(crate) fb_aux_damage: &'a [DamageRect],
     /// Decoded DID buffer in *display* coordinates, 2048×1024, stride 2048.
     /// Rex3Screen::decode_did() fills this before calling compose().
     pub did:              &'a [u8],
@@ -31,8 +36,27 @@ pub struct CompositorSource<'a> {
     /// Visible display dimensions decoded from VC2 video timings
     pub width:            usize,
     pub height:           usize,
-    /// Heartbeat: only status-bar rows changed — skip full DID upload.
+    /// The screen's picture did not change: what the window shows is still
+    /// the picture the last frame was made of, and only the status bar may
+    /// be new. A compositor whose texture holds that picture has nothing
+    /// to upload and nothing to render again.
     pub status_bar_only:  bool,
+    /// A finished frame (stride 2048, `0xAABBGGRR`, R in the low byte) from a board that does its
+    /// own composition (GR2). When `Some`, compositors present it verbatim and
+    /// ignore every Newport field above except `width`/`height`.
+    pub prebuilt:         Option<&'a [u32]>,
+}
+
+/// Whether a compositor can leave its texture as it is: the screen says
+/// the picture did not change, and the texture holds the picture of that
+/// size already. A compositor that has never made one (`current` false)
+/// has nothing to leave.
+pub(crate) fn holds_current_picture(
+    src: &CompositorSource<'_>,
+    current: bool,
+    size: (usize, usize),
+) -> bool {
+    current && src.status_bar_only && size == (src.width, src.height)
 }
 
 /// Compositor: maps hardware source state to a composited GL texture.
@@ -47,6 +71,11 @@ pub trait Compositor: Send {
     /// The returned texture is owned by the compositor and valid until the
     /// next call to `compose()` or until `destroy()`.
     fn compose(&mut self, src: &CompositorSource<'_>, gl: &glow::Context) -> glow::Texture;
+
+    /// Whether the last `compose()` changed the picture the returned
+    /// texture holds. False when the compositor found the picture unchanged
+    /// and left its texture as it was.
+    fn picture_changed(&self) -> bool { true }
 
     /// Called when the display resolution changes so the compositor can resize
     /// any internal GPU resources.  Default is a no-op.
@@ -70,21 +99,33 @@ pub trait Compositor: Send {
 /// Pure-CPU compositor.  Runs the per-pixel loop into a `Vec<u32>`, uploads to
 /// a GL texture via `glTexSubImage2D`, and returns that texture.
 pub struct SwCompositor {
-    /// CPU pixel buffer: stride-2048 array, exactly 2048×1024 words.
+    /// CPU pixel buffer: stride 2048, `FB_MAX_H` rows.
     buf:    Vec<u32>,
     /// GL texture that holds the last uploaded frame.
     tex:    Option<glow::Texture>,
+    /// The texture holds the picture the screen shows: nothing needs
+    /// composing or uploading until the picture changes.
+    picture_current: bool,
+    /// The size the texture was made for.
+    current_size: (usize, usize),
+    /// The last compose changed the picture.
+    picture_changed: bool,
 }
 
 impl SwCompositor {
     pub fn new() -> Self {
         Self {
-            buf: vec![0u32; 2048 * 1024],
+            buf: vec![0u32; crate::disp::FB_STRIDE * crate::disp::FB_MAX_H],
             tex: None,
+            picture_current: false,
+            current_size: (0, 0),
+            picture_changed: true,
         }
     }
 
-    /// Raw composited pixel buffer (stride 2048, 0xFFBBGGRR). Valid after `compose_pixels()`.
+    /// Raw composited pixel buffer (stride 2048, 0xFFBBGGRR: R in the low byte).
+    /// Valid after `compose_pixels()`. Note: the `r_*`/`b_*` names in
+    /// `compose_pixels` follow Newport's CMAP layout, whose bits 23:16 are blue.
     pub fn pixels(&self) -> &[u32] { &self.buf }
 
     fn ensure_tex(&mut self, gl: &glow::Context) -> glow::Texture {
@@ -95,7 +136,7 @@ impl SwCompositor {
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
             gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA as i32,
-                2048, 1024, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
+                2048, crate::disp::FB_MAX_H as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
             t
         };
         self.tex = Some(t);
@@ -108,14 +149,22 @@ impl SwCompositor {
     /// After this, `self.buf` holds the composited frame; call `upload_gl` to
     /// push it to the GPU, or read `self.buf` directly for CPU readback.
     pub fn compose_pixels(&mut self, src: &CompositorSource<'_>) {
-        use crate::vc2::{
+        use crate::dev::ng1::vc2::{
             VC2_REG_CURRENT_CURSOR_X, VC2_REG_WORKING_CURSOR_Y, VC2_REG_CURSOR_ENTRY_PTR,
             VC2_REG_DISPLAY_CONTROL, VC2_CTRL_CURSOR_EN, VC2_CTRL_CURSOR_SIZE,
         };
-        use crate::rex3::ModeEntry;
+        use crate::dev::ng1::rex3::ModeEntry;
 
         let width  = src.width;
         let height = src.height;
+
+        if let Some(frame) = src.prebuilt {
+            for y in 0..height {
+                let row = y * 2048;
+                self.buf[row..row + width].copy_from_slice(&frame[row..row + width]);
+            }
+            return;
+        }
 
         let cursor_x_reg   = src.vc2_regs[VC2_REG_CURRENT_CURSOR_X   as usize];
         let cursor_y_reg   = src.vc2_regs[VC2_REG_WORKING_CURSOR_Y   as usize];
@@ -244,7 +293,23 @@ impl Compositor for SwCompositor {
     fn compose(&mut self, src: &CompositorSource<'_>, gl: &glow::Context) -> glow::Texture {
         let width  = src.width;
         let height = src.height;
+        // The picture did not change: the texture holds it already, and
+        // composing it again would only cost a pass over every pixel and
+        // an upload of the whole frame.
+        if holds_current_picture(src, self.picture_current, self.current_size) {
+            if let Some(tex) = self.tex {
+                self.picture_changed = false;
+                return tex;
+            }
+        }
+        crate::pf_counter!(crate::perfetto::events::REX3_UPLOAD_RGB_BYTES, 0);
+        crate::pf_counter!(crate::perfetto::events::REX3_UPLOAD_AUX_BYTES, 0);
+        crate::pf_counter!(crate::perfetto::events::REX3_UPLOAD_RGB_RECTS, 0);
+        crate::pf_counter!(crate::perfetto::events::REX3_UPLOAD_AUX_RECTS, 0);
+        {
+            crate::pf_scope!(crate::perfetto::events::REX3_COMPOSE);
         self.compose_pixels(src);
+        }
 
         // Upload to GL texture
         let tex = self.ensure_tex(gl);
@@ -259,20 +324,73 @@ impl Compositor for SwCompositor {
                 glow::TEXTURE_2D, 0,
                 0, 0, width as i32, height as i32,
                 glow::RGBA, glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(u8_slice),
+                glow::PixelUnpackData::Slice(Some(u8_slice)),
             );
             gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
         }
+        self.picture_current = true;
+        self.current_size = (width, height);
+        self.picture_changed = true;
         tex
     }
+
+    fn picture_changed(&self) -> bool { self.picture_changed }
 
     fn destroy(&mut self, gl: &glow::Context) {
         if let Some(t) = self.tex.take() {
             unsafe { gl.delete_texture(t); }
         }
+        self.picture_current = false;
+        self.current_size = (0, 0);
     }
 
     fn read_pixels(&self) -> Option<&[u32]> {
         Some(&self.buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A source with the fields the keep rule looks at; the rest are empty.
+    fn source(width: usize, height: usize, status_bar_only: bool) -> CompositorSource<'static> {
+        CompositorSource {
+            fb_rgb: &[],
+            fb_aux: &[],
+            fb_rgb_damage: &[],
+            fb_aux_damage: &[],
+            did: &[],
+            xmap_mode: &[0; 32],
+            xmap_config: 0,
+            xmap_cursor_cmap: 0,
+            xmap_popup_cmap: 0,
+            cmap: &[0; 8192],
+            ramdac: &[0; 256],
+            vc2_ram: &[],
+            vc2_regs: &[0; 32],
+            topscan: 0,
+            cursor_x_adjust: 0,
+            width,
+            height,
+            status_bar_only,
+            prebuilt: None,
+        }
+    }
+
+    /// A compositor keeps its texture only when the screen says the picture
+    /// did not change, it has a picture of its own, and that picture is of
+    /// the size the screen shows.
+    #[test]
+    fn a_picture_is_kept_only_when_it_is_the_one_on_show() {
+        let src = source(1280, 1024, true);
+        assert!(holds_current_picture(&src, true, (1280, 1024)));
+        // Nothing composed yet: there is no picture to keep.
+        assert!(!holds_current_picture(&src, false, (1280, 1024)));
+        // The screen has a new picture.
+        let new = source(1280, 1024, false);
+        assert!(!holds_current_picture(&new, true, (1280, 1024)));
+        // Another size: the texture holds a picture of another size.
+        assert!(!holds_current_picture(&src, true, (1280, 768)));
     }
 }

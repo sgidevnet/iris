@@ -1,0 +1,280 @@
+# The bare-metal suites — cpu-tests/ and bench/.
+#
+# One workflow because they are the same machine: both build a guest binary
+# with the MIPS cross toolchain, then run it against IRIS. The engine (interp
+# or jitv2) is a cargo feature and the CPU is a runtime flag, so each engine is
+# built once and every CPU runs on that binary. The release profile is fat-LTO
+# with codegen-units=1, so an emulator build is the dominant cost in this
+# repo's CI; running another CPU on a built binary costs under a minute.
+#
+# The two suites answer different questions and neither replaces the other:
+#
+#   cpu-tests  is this instruction correct — one at a time, clean state.
+#              R4400 vs R5000 because the mips4/ group requires each MIPS IV
+#              instruction to compute on R5000 and raise Reserved Instruction
+#              on R4400; the R10000, R12000 and R14000 because their FPU, CP0,
+#              TLB and cache differ from both (cpu-tests/docs/r10000.md).
+#              interp vs jitv2 because a guest-visible ISA suite is the
+#              cleanest JIT differential available. The R4400 and R5000 also
+#              run the cache model the engine does not default to (shadow on
+#              the interpreter, full under jitv2), so both models are judged
+#              on both engines' binaries.
+#
+#   bench      is it still correct after ten million of them, with whatever
+#              state the last million left — and how long did that take.
+#
+# CI gates bench on its ACCURACY score, never on its performance numbers: a
+# shared runner's throughput varies by more than most real regressions, so a
+# perf threshold would either catch nothing or fire every other week. The
+# figures are still collected and uploaded so a run can be read after the fact.
+#
+# Both suites run on every CPU even when the first fails, so a cpu-tests
+# failure never hides the benchmark's accuracy result. cpu-tests has known
+# findings (cpu-tests/docs/findings.md); a cell passes when exactly the tests
+# in cpu-tests/expected-failures.txt fail. Both suites are cargo integration
+# tests (tests/cpu_tests.rs, tests/bench_accuracy.rs), one case per CPU, and
+# a failing case names the tests or kernels that broke in its message.
+
+name: Bare-metal suites
+
+on:
+  push:
+    branches: [ "main" ]
+    paths: &suite_paths
+      - 'cpu-tests/**'
+      - 'bench/**'
+      - 'src/cpu/mips_*.rs'
+      - 'src/cpu/jitv2/**'
+      - 'src/elf.rs'
+      - 'src/dev/testdev.rs'
+      - 'src/bench_report.rs'
+      - 'src/bench_runner.rs'
+      - 'src/benchsuite.rs'
+      - 'src/bin/iris_bench.rs'
+      - 'tests/common/**'
+      - 'tests/cpu_tests.rs'
+      - 'tests/bench_accuracy.rs'
+      - '.config/nextest.toml'
+      - '.github/workflows/suites.yml'
+  pull_request:
+    branches: [ "main" ]
+    paths: *suite_paths
+  workflow_dispatch:
+
+# One run per pull request and one for main; a newer push cancels the older run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # libchdman-rs fetches a prebuilt archive at build time; compile from source
+  # when that download fails.
+  LIBCHDMAN_PREBUILT_FALLBACK: "1"
+
+jobs:
+  guests:
+    name: Build the guest binaries
+    runs-on: &ubuntu ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      # Every guest binary is built with the one pinned MIPS compiler, in the
+      # container developers use (cpu-tests/docs/toolchain.md). The benchmark
+      # measures compiled guest code, so CI building with another compiler
+      # would test another benchmark.
+      - name: Build the pinned MIPS toolchain
+        run: docker build -t iris-guest-toolchain -f cpu-tests/toolchain.Containerfile cpu-tests
+
+      # bench/prebuilt/irisbench.elf is linked into `iris` with include_bytes!
+      # so the benchmark runs on a machine with no cross toolchain. Accuracy is
+      # scored against golden checksums compiled *into* the image, so a stale
+      # image reports failures to users that are not real, and an image from
+      # another compiler silently changes every benchmark figure. Checked
+      # before the rebuild below overwrites it; the version check names the
+      # compiler, which the byte comparison afterwards cannot.
+      - name: bench — checked-in guest binary was built by the pinned compiler
+        run: make -C bench check-prebuilt
+
+      # The FP vectors and golden checksums come from host programs, the guest
+      # binaries from the pinned toolchain. `make vectors` also cross-checks its
+      # exact rational arithmetic against the runner's own FPU, and the golden
+      # run doubles as a determinism check: a kernel that depends on
+      # uninitialised memory or host byte order produces a different table on
+      # a different runner.
+      - name: Regenerate and rebuild everything checked in
+        run: |
+          make -C cpu-tests vectors
+          make -C bench golden
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/src -w /src \
+            iris-guest-toolchain sh -c 'make -C cpu-tests all && make -C bench prebuilt'
+
+      - name: Checked-in generated files match what the generators build
+        run: |
+          git diff --exit-code --stat || {
+            echo "::error::a checked-in generated file is stale. Rerun make -C cpu-tests vectors, make -C bench golden and make -C bench prebuilt (in the toolchain container), and commit the result."
+            exit 1; }
+
+      # One guest for both engines, which is what makes them a differential
+      # test rather than independent runs. The bench cases run the checked-in
+      # image, which the step above has just shown to be current.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cputest-elf
+          path: cpu-tests/build/cputest.elf
+          if-no-files-found: error
+
+  # The same kernels, natively. Its accuracy score must be 100% by
+  # construction, since it is the source of the golden values, so a failure
+  # here means a kernel is not deterministic even against itself.
+  host-baseline:
+    name: Host baseline
+    runs-on: *ubuntu
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build and run
+        run: |
+          make -C bench hostbench
+          ./bench/build/irisbench-host | tee bench/build/host.log
+          grep -q 'IRIS-BENCH-DONE rc=0' bench/build/host.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: bench-host-log
+          path: bench/build/host.log
+          if-no-files-found: ignore
+
+  # The path a released application takes: no subprocess, no ELF on disk, the
+  # guest image read straight out of the binary. It exercises the plumbing, not
+  # the CPU model, so one run is enough.
+  embedded:
+    name: Embedded runner
+    runs-on: *ubuntu
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libgtk-4-dev libadwaita-1-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --release --lib bench_runner -- --ignored --nocapture
+
+  suites:
+    name: ${{ matrix.engine }}
+    needs: guests
+    runs-on: *ubuntu
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: interp
+            features: ""
+          - engine: jitv2
+            features: jitv2
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libgtk-4-dev libadwaita-1-dev
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: cputest-elf
+          path: cpu-tests/build
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39  # v2.90.3
+        with:
+          tool: nextest
+
+      # Each case spawns the iris and iris-bench cargo built for the tests,
+      # with this job's features, so it cannot judge another engine's binary.
+      # The CPU is a runtime flag: one build covers every CPU.
+      #
+      # Tests are normally built panic=unwind, which compiles the iris library
+      # a second time beside the panic=abort copy the release binaries link.
+      # Built panic=abort (a nightly cargo setting), they share the one copy.
+      #
+      # One test thread: the bench cases time the guest, and emulators sharing
+      # the runner's cores would time each other, so the uploaded figures
+      # could not be compared.
+      - name: cpu-tests and bench
+        env:
+          CARGO_UNSTABLE_PANIC_ABORT_TESTS: true
+          IRIS_BENCH_RESULTS: ${{ github.workspace }}/bench/build/results
+          # Beside nextest's report, one case per guest test, so a failing
+          # cell's annotations name the tests and kernels that broke.
+          IRIS_SUITE_JUNIT: ${{ github.workspace }}/target/nextest/ci
+        run: >
+          cargo nextest run --profile ci --release --features "${{ matrix.features }}"
+          --test cpu_tests --test bench_accuracy --run-ignored all --test-threads 1
+
+      - uses: mikepenz/action-junit-report@a16be3a69023e9bd7e748ede768b3282ea7b30ce  # v6.7.1
+        if: ${{ !cancelled() }}
+        with:
+          report_paths: target/nextest/ci/*.xml
+          annotate_only: true
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: suites-${{ matrix.engine }}
+          path: |
+            target/tmp/bare-metal
+            target/nextest/ci/*.xml
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: bench-results-${{ matrix.engine }}
+          path: bench/build/results
+          if-no-files-found: ignore
+
+      # The comparison report needs only this binary, failing cases or not.
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && matrix.engine == 'interp' }}
+        with:
+          name: iris-bench
+          path: target/release/iris-bench
+          if-no-files-found: ignore
+
+  report:
+    name: Comparison report
+    needs: suites
+    if: ${{ !cancelled() }}
+    runs-on: *ubuntu
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      # iris-bench links libasound at run time.
+      - run: sudo apt-get update && sudo apt-get install -y libasound2t64
+      - uses: actions/download-artifact@v8
+        with:
+          name: iris-bench
+          path: target/release
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bench-results-*
+          path: bench/build/results
+          merge-multiple: true
+      - name: Report
+        run: |
+          chmod +x target/release/iris-bench
+          ./target/release/iris-bench report --format md | tee bench/build/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bench-report
+          path: bench/build/report.md
+          if-no-files-found: ignore

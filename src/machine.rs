@@ -6,81 +6,139 @@ use std::net::TcpStream;
 use std::sync::mpsc;
 use std::thread;
 
-use crate::config::{GraphicsBoard, MachineConfig, MachineProfile, NetworkConfig};
-use crate::traits::{BusDevice, Device, Resettable, Saveable, MachineEvent};
+use crate::devices::DeviceModel as Card;
+use crate::config::{GraphicsBoard, MachineConfig, MachineProfile, NetworkConfig, ScsiDeviceConfig};
+use crate::machine_state::GuestState;
+use crate::traits::{BusDevice, Device, Resettable, Saveable, MachineEventQueue, MachineEvents, MachineFatal};
 use crate::locks::LockMonitor;
-use crate::eeprom_93c56::Eeprom93c56;
+use crate::dev::eeprom_93c56::Eeprom93c56;
 use crate::physical::Physical;
+use crate::ip22_bus::{Ip22Bus, Ip22Devices};
 
 // Helper for passing *mut Physical into a Send+Sync closure (MEMCFG callback).
 // Safety: Physical is Send+Sync, and the Arc keeps it alive for the callback's lifetime.
-struct PhysPtr(*mut Physical);
-unsafe impl Send for PhysPtr {}
-unsafe impl Sync for PhysPtr {}
-impl PhysPtr {
-    fn get(&self) -> *mut Physical { self.0 }
-}
-use crate::mem::Memory;
-use crate::prom::Prom;
-use crate::mc::MemoryController;
-use crate::mips_tlb::MipsTlb;
-use crate::mips_exec::{MipsExecutor, MipsCpu, MipsCpuConfig, MipsCpuDebugAdapter};
+use crate::physical::RamBank;
+use crate::dev::prom::Prom;
+use crate::dev::mc::MemoryController;
+
+/// The processors an Indy or `indigo2_ip22` shipped with, the default first.
+/// The R10000 Indigo2 is the IP28 board.
+pub const CPUS: &[&Part] = &[&parts::R4400_150, &parts::R5000_180_EARLY];
+
+/// The IP28's.
+pub const IP28_CPUS: &[&Part] = &[&parts::R10000_195_EARLY];
+/// The IP28's SysClk divisor as R10000 Config.EC encodes it, and its value.
+const IP28_SYSCLK_EC: u32 = 7;
+const IP28_SYSCLK_DIV: u64 = 4;
+use crate::cpu::mips_tlb::MipsTlb;
+use crate::cpu::mips_exec::{MipsExecutor, MipsCpu, MipsCpuConfig, MipsCpuDebugAdapter};
 use crate::gdb_stub::CpuDebug;
-use crate::mips_cache_v2::R4000Cache;
-use crate::hpc3::Hpc3;
-use crate::ioc::Ioc;
+use crate::cpu::parts::{self, Part};
+use crate::cpu::mips_cache_v2::MipsCache;
+use crate::dev::hpc3::Hpc3;
+use crate::dev::ioc::{Ioc, GioSlot, GIO_SLOT_MAP, profile_idx};
 use crate::monitor::Monitor;
-use crate::rex3::Rex3;
-use crate::snapshot::{Snapshot, Manifest, SCHEMA_VERSION, ChunksManifest, DiskRef, enabled_features};
+use crate::dev::ng1::rex3::Rex3;
+use crate::snapshot::{Snapshot, Manifest, SCHEMA_VERSION, ChunksManifest, DiskRef, NamedChunk, enabled_features};
 use crate::chunk_store::{ChunkStore, get_chunks_as_words, put_words_as_chunks};
 use crate::hptimer::TimerManager;
+use crate::workstation::{MachineRef, MachineSlot, SystemController, Workstation};
 
-pub fn emulator_name() -> &'static str {
-    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    NAME.get_or_init(|| {
+/// The profile of the machine this process is running, set by
+/// [`crate::workstation::build`] so [`emulator_name`] can pick a model word
+/// that matches it. Stored as the `MachineProfile` discriminant; `u8::MAX`
+/// means no machine has been built yet.
+static EMULATOR_PROFILE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+/// Record the profile of the machine being built (see [`emulator_name`]).
+pub fn set_emulator_profile(profile: MachineProfile) {
+    EMULATOR_PROFILE.store(profile as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn emulator_profile() -> Option<MachineProfile> {
+    let raw = EMULATOR_PROFILE.load(std::sync::atomic::Ordering::Relaxed);
+    MachineProfile::EVERY.into_iter().find(|p| *p as u8 == raw)
+}
+
+/// The words an `I` in the expansion may stand for, per machine. Each list
+/// names the machine as the user configured it, so the title never calls an
+/// Indigo2 an Indy or an O2 anything but IP32. Without a profile only the
+/// model-neutral words remain.
+fn emulator_name_thirds(profile: Option<MachineProfile>) -> &'static [&'static str] {
+    match profile {
+        Some(MachineProfile::IndyIp24) => &["IRIX", "Iris", "IPsomething", "Indy", "IP24"],
+        Some(MachineProfile::Indigo2Ip22) => &["IRIX", "Iris", "IPsomething", "Indigo2", "IP22"],
+        Some(MachineProfile::Indigo2Ip28) => &["IRIX", "Iris", "IPsomething", "Indigo2", "IP28"],
+        Some(MachineProfile::O2Ip32) => &["IRIX", "Iris", "IPsomething", "IP32"],
+        Some(MachineProfile::OctaneIp30) => &["IRIX", "Iris", "IPsomething", "IP30"],
+        Some(MachineProfile::Origin200Ip29) => &["IRIX", "Iris", "IPsomething", "IP29"],
+        Some(MachineProfile::Origin2000Ip27 | MachineProfile::Onyx2Ip27) => &["IRIX", "Iris", "IPsomething", "IP27"],
+        Some(MachineProfile::FuelIp34) => &["IRIX", "Iris", "IPsomething", "IP34"],
+        Some(MachineProfile::TezroIp53) => &["IRIX", "Iris", "IP53"],
+        Some(MachineProfile::Origin3200Ip35 | MachineProfile::Onyx3000Ip35) => &["IRIX", "Iris", "IPsomething", "IP35"],
+        None => &["IRIX", "Iris", "IPsomething"],
+    }
+}
+
+/// The emulator's name for banners and window titles. Three runs in four it
+/// is the canonical one; otherwise an expansion of IRIS rolled once per
+/// process, whose third word is chosen to match the machine profile that
+/// `set_emulator_profile` recorded (so a GUI that starts a different machine
+/// later gets the same roll with the right model word).
+pub fn emulator_name() -> String {
+    /// `None` for the canonical name, else the roll (first, third, fourth).
+    static ROLL: std::sync::OnceLock<Option<(usize, u64, usize)>> = std::sync::OnceLock::new();
+    const FIRSTS: [&str; 9] = ["Irresponsible", "Incredible", "Insufferable", "Infuriating", "Inaccurate", "Incomplete", "Interactive", "Indomitable", "Irresistible"];
+    const FOURTHS: [&str; 4] = ["Simulator", "System", "Substitute", "Sandbox"];
+
+    let roll = ROLL.get_or_init(|| {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos() as u64;
-
         if now % 4 != 0 {
-            return "Irresponsible Rust IRIX Simulator".to_string();
+            return None;
         }
+        Some((((now / 4) % FIRSTS.len() as u64) as usize, now / 64, ((now / 256) % FOURTHS.len() as u64) as usize))
+    });
 
-        let firsts = ["Irresponsible", "Incredible", "Insufferable", "Infuriating", "Inaccurate", "Incomplete", "Interactive", "Indomitable", "Irresistible"];
-        let thirds = ["IRIX", "Indy", "Iris"];
-        let fourths = ["Simulator", "System", "Substitute", "Sandbox"];
-
-        let first = firsts[((now / 4) % firsts.len() as u64) as usize];
-        let third = thirds[((now / 64) % thirds.len() as u64) as usize];
-        let fourth = fourths[((now / 256) % fourths.len() as u64) as usize];
-
-        format!("{} Rust {} {}", first, third, fourth)
-    }).as_str()
+    match *roll {
+        None => "Irresponsible Rust IRIX Simulator".to_string(),
+        Some((first, third_roll, fourth)) => {
+            let thirds = emulator_name_thirds(emulator_profile());
+            let third = thirds[(third_roll % thirds.len() as u64) as usize];
+            format!("{} Rust {} {}", FIRSTS[first], third, FOURTHS[fourth])
+        }
+    }
 }
 
 pub struct Machine {
-    cpu: Arc<MipsCpu<MipsTlb, R4000Cache>>,
-    _phys: Arc<Physical>, // Keep reference to Physical Bus
+    cpu: Arc<dyn crate::cpu::mips_exec::CpuDevice>,
+    /// Where this machine has memory.
+    memory: Arc<crate::memory_map::MemoryMap>,
+    /// The physical bus and the Indy's or Indigo2's devices on it.
+    board: Arc<Ip22Bus>,
     mc: MemoryController,
     hpc3: Hpc3,
     monitor: Arc<Monitor>,
+    /// TCP port the monitor serves on 127.0.0.1 (`cfg.monitor_port`).
+    monitor_port: u16,
     /// Sender for async machine events (HardReset, PowerOff) from devices.
-    pub event_tx: mpsc::SyncSender<MachineEvent>,
-    event_rx: Option<mpsc::Receiver<MachineEvent>>,
+    pub event_tx: MachineEvents,
+    event_rx: Option<MachineEventQueue>,
+    /// Reliable, unbounded terminal-device-fault path.
+    fatal_rx: Option<mpsc::Receiver<MachineFatal>>,
+    /// First terminal device failure. A failed machine cannot restart.
+    fatal_fault: Option<MachineFatal>,
     timer_manager: Arc<TimerManager>,
     /// When `cfg.ci` is set, the channel-A backend is replaced by this
     /// in-process one so the CI control socket can drive the console.
-    ci_serial: Option<Arc<crate::z85c30::CiSerialBackend>>,
-    /// Most recent snapshot restored via `ci_restore`. `rollback` reuses this
-    /// name as the fallback path if the in-memory checkpoint is absent.
-    last_restore: Option<String>,
-    /// In-memory copy of the just-loaded state, taken at the end of every
-    /// successful `ci_restore`. Lets `ci_rollback` skip disk IO and TOML
-    /// re-parsing — paste back the cached `toml::Value`s and `memcpy` the
-    /// bank/framebuffer buffers. Cleared on any explicit `load_snapshot`
-    /// outside the CI path.
-    last_restore_checkpoint: Option<RollbackCheckpoint>,
+    ci_serial: Option<Arc<crate::dev::serial_host::CiSerialBackend>>,
+    /// The shared `--serial-log` sink, kept so `stop` can flush a final
+    /// partial line (wall-timestamp mode holds one until its newline).
+    serial_log: Option<Arc<crate::dev::serial_log::SerialLog>>,
+    /// The last snapshot loaded, for `parent` and `rollback`.
+    restored: crate::snapshot::Restored,
     /// Path of the configured scratch SCSI volume, if any. The CI socket reads
     /// and writes this file directly (with the machine briefly stopped) to
     /// inject/exfiltrate files without going through the network. None when no
@@ -90,503 +148,543 @@ pub struct Machine {
     /// size per SCSI id). Written into snapshot manifests and validated on
     /// restore so captured state never lands on a different base disk.
     disks: Vec<DiskRef>,
+    /// The GIO cards and where they sit, recorded in snapshot manifests.
+    gio_slots: Vec<(String, crate::slot_path::MachineSlotPath)>,
     /// Configured nvram file path, recorded in snapshot manifests.
     nvram_path: String,
-    /// Host-forced Newport resolution from `[graphics] resolution` at construction.
-    display_resolution: crate::vc2_timings::NewportResolution,
-    /// Whether Newport compositor is active (not headless / not XZ board).
+    /// Host-forced Newport resolution from a `newport` entry's `resolution` at construction.
+    display_resolution: [crate::dev::ng1::vc2_timings::NewportResolution; 2],
+    /// Whether Newport is the selected graphics board.
     newport_active: bool,
     /// Indigo2 IP22 fullhouse layout (`!guinness`).
     fullhouse: bool,
+    /// Pointer slot shared by every holder of a raw `*mut Machine` — the
+    /// monitor's `SystemController`, the `machine-events` thread and the CI
+    /// server. Created on first use by `machine_slot` and nulled in `Drop`, so
+    /// a handle that outlives this Machine sees "machine is not running"
+    /// instead of freed memory.
+    controller_slot: Option<MachineSlot>,
+    controller_registered: bool,
+    /// Where the machine is in its start/stop lifecycle. Never `Running`:
+    /// `status` derives that from the CPU's own running flag, so an
+    /// execution-control command cannot leave it stale. See
+    /// [`crate::machine_state`].
+    lifecycle: GuestState,
 }
 
-/// In-memory snapshot of the just-restored guest state. Populated at the end
-/// of `ci_restore`; consumed by `ci_rollback`. Trades ~270 MB of RSS for
-/// disk-IO-free rollback.
-struct RollbackCheckpoint {
-    /// Snapshot directory (saves/<name>/) — re-used by rollback to reflink
-    /// the COW overlays back into place.
-    overlay_dir: std::path::PathBuf,
-    /// Per-SCSI-id dirty sector lists from cow.toml at the time of restore.
-    overlay_sets: Vec<(usize, Vec<u64>)>,
+/// The snapshot state of an IMPACT board in the second GIO graphics slot; the one in the graphics slot keeps `mgras`.
+const MGRAS_HEAD1_STATE: &str = "mgras_gio0";
 
-    /// Native-endian RAM bank words. `bank_words[i].len() ==
-    /// banks[i].size_bytes / 4` for present banks; populated for all four.
-    bank_words: [Vec<u32>; 4],
-
-    /// Framebuffer contents (RGB, aux). `None` when running headless.
-    framebuffers: Option<(Vec<u32>, Vec<u32>)>,
-
-    /// Parsed device save_state TOMLs. Holding `toml::Value` directly skips
-    /// the ~80 ms cpu.toml string-parse cost on every rollback.
-    cpu: toml::Value,
-    mc: toml::Value,
-    ioc: toml::Value,
-    scc: toml::Value,
-    pit: toml::Value,
-    ps2: toml::Value,
-    rtc: toml::Value,
-    eeprom: toml::Value,
-    scsi: toml::Value,
-    seeq: toml::Value,
-    hpc3: toml::Value,
-    rex3: Option<toml::Value>,
-    rex3_head1: Option<toml::Value>,
-}
-
-/// Full-machine in-memory checkpoint captured from *live* running state
-/// (unlike `RollbackCheckpoint`, which is specifically "the state right
-/// after the most recent `ci_restore` from a named snapshot on disk" and
-/// re-reads that snapshot's `cow.toml` to reflink SCSI overlays back into
-/// place on rollback). Used by the interactive monitor's `j2 trace <n>` /
-/// `j2 replay` (`SystemController::execute_command`) to get a real,
-/// byte-exact rewind point — including device state, not just CPU
-/// registers — for comparing an interpreter-only reference run against a
-/// real-JIT-dispatch run of the same instruction window.
-///
-/// Deliberately does **not** capture SCSI controller or COW-overlay dirty-
-/// sector state — there is no "just loaded from snapshot X" name to
-/// reference here (this captures live, mid-session state, not a disk
-/// snapshot restore), and building a live-capture equivalent of
-/// `RollbackCheckpoint`'s overlay handling is real, correctness-sensitive
-/// work (get it wrong and it's disk corruption, not just a debugging
-/// inconvenience) that early-boot PROM debugging — the actual motivating
-/// use case — doesn't need at all (PROM hasn't touched SCSI yet). Restoring
-/// a `LiveCheckpoint` taken after the guest has performed real disk I/O
-/// will silently leave SCSI/disk state at whatever it drifted to during the
-/// replayed window, not rewound — safe for CPU/JIT correctness comparisons
-/// (nothing here reads disk contents), unsafe to treat as a general
-/// save-state substitute once boot reaches real disk access.
-pub(crate) struct LiveCheckpoint {
-    bank_words: [Vec<u32>; 4],
-    framebuffers: Option<(Vec<u32>, Vec<u32>)>,
-    cpu: toml::Value,
-    mc: toml::Value,
-    ioc: toml::Value,
-    scc: toml::Value,
-    pit: toml::Value,
-    ps2: toml::Value,
-    rtc: toml::Value,
-    eeprom: toml::Value,
-    seeq: toml::Value,
-    hpc3: toml::Value,
-    rex3: Option<toml::Value>,
-    rex3_head1: Option<toml::Value>,
-}
+#[cfg(feature = "wgpu")]
+type ResidentCheckpoint = (toml::Value, (Vec<u32>, Vec<u32>));
 
 impl Machine {
+    /// Build the Indy or Indigo2 `cfg` describes. Panics if its PROM cannot
+    /// be loaded; [`try_new`](Self::try_new) returns the error instead.
     pub fn new(cfg: MachineConfig) -> Self {
+        Self::register_host_services();
+        Self::new_with_testdev(cfg, None)
+    }
+
+    /// `new`, but construction errors are returned to the caller instead of panicking.
+    pub fn try_new(cfg: MachineConfig) -> Result<Self, String> {
+        Self::register_host_services();
+        Self::try_new_with_testdev(cfg, None)
+    }
+
+    fn register_host_services() {
+        // Host calls (iris-hostcall): the self-test service is always there
+        // when the feature is built in, so a guest can prove the trap works.
+        #[cfg(feature = "hostcall")]
+        iris_hostcall::register(iris_hostcall::SELFTEST, Box::new(iris_hostcall::SelfTest));
+        #[cfg(feature = "hostgl")]
+        iris_hostgl::register();
+    }
+
+    /// `new`, with the bare-metal test device supplied by the caller rather
+    /// than built from `cfg.test_device_dump`. Passing one enables it — the
+    /// device *is* the request, so `cfg.test_device` need not also be set.
+    ///
+    /// Exists for hosts that link IRIS as a library and need the guest's
+    /// console and exit code delivered in-process instead of to stdout and
+    /// `process::exit` (`crate::bench_runner`, `TestDevice::new_embedded`).
+    pub fn new_with_testdev(
+        cfg: MachineConfig,
+        testdev_override: Option<Arc<crate::dev::testdev::TestDevice>>,
+    ) -> Self {
+        Self::try_new_with_testdev(cfg, testdev_override)
+            .unwrap_or_else(|error| panic!("machine construction failed: {error}"))
+    }
+
+    /// [`new_with_testdev`](Self::new_with_testdev), returning construction errors.
+    pub fn try_new_with_testdev(
+        cfg: MachineConfig,
+        testdev_override: Option<Arc<crate::dev::testdev::TestDevice>>,
+    ) -> Result<Self, String> {
+        let prom = Prom::for_profile(cfg.machine.profile, &cfg.prom)?;
+        Self::try_with_prom(cfg, testdev_override, prom)
+    }
+
+    fn try_with_prom(
+        mut cfg: MachineConfig,
+        testdev_override: Option<Arc<crate::dev::testdev::TestDevice>>,
+        prom: Prom,
+    ) -> Result<Self, String> {
+        cfg.validate_newport_raster_gate()?;
+        // The rig takes any part: `MachineConfig::cpu_part` looks at this.
+        if testdev_override.is_some() && !cfg.has_device("test_device") {
+            cfg.set_device("test_device", true);
+        }
+        let resolved = crate::topology::DevicePlacement::new(&cfg)?;
+        let gio: Vec<(u8, Card)> = resolved.placed().filter_map(|(d, at)| Some((at.gio_slot()?, d.device.clone()))).collect();
         // Capture config flags that are needed after the local `cfg` binding
         // is shadowed later in this function.
         let ci_enabled = cfg.ci;
         let perf = cfg.perf.clone();
         #[cfg(feature = "jitv2")]
-        let jitv2_threads = cfg.jitv2.threads;
-        let display_resolution = cfg.graphics.resolution;
-        let newport_active = !cfg.headless && cfg.graphics.board == GraphicsBoard::Newport;
+        let (jitv2_threads, jitv2_threads_reason) = cfg.jitv2_pool_size();
+        #[cfg(feature = "jitv2")]
+        let jitv2_compile = cfg.jitv2.compile;
+        let board = resolved.board().cloned();
+        let head = resolved.heads().next().map(|b| b.model);
+        let display_resolution = [board.as_ref(), resolved.heads().next()].map(|b| b.map_or_else(Default::default, |b| b.resolution));
+        let board = board.map(|b| b.model);
+        let newport_active = board == Some(GraphicsBoard::Newport);
+        let monitor_port = cfg.monitor_port.unwrap_or(crate::monitor::DEFAULT_PORT);
+        let cfg_cpu_model = cfg.cpu_part().expect("validate() accepted the cpu");
 
-        if !cfg.machine.profile.supported() {
-            eprintln!(
-                "iris: machine profile \"{}\" is not implemented; use {}",
-                cfg.machine.profile.label(),
-                MachineProfile::IndyIp24.label(),
-            );
-            std::process::exit(1);
-        }
         let guinness = cfg.machine.profile.guinness();
 
-        // 0. Shared EEPROM
-        let eeprom = Arc::new(Mutex::new(Eeprom93c56::new()));
-        // CACHSZ_REG (word 0x11): secondary cache size in 4KB pages.
-        // PROM reads this when SC=1 (size_2nd_cache probe returns 0) to determine L2 size.
-        // r5ksc without r5ksc_triton: external SC sized via EEPROM. 256 = 1MB (256 × 4KB).
-        // r5ksc_triton: Triton reports L2 size via CONFIG_TR_SS — EEPROM word left 0.
-        // r5k without r5ksc: no L2 — leave 0 so PROM sees no secondary cache.
-        #[cfg(all(feature = "r5ksc", not(feature = "r5ksc_triton")))]
-        eeprom.lock().set_cachsz((crate::mips_cache_v2::L2_SIZE / 4096) as u16);
-        #[cfg(all(feature = "r5k", not(feature = "r5ksc")))]
-        eeprom.lock().set_cachsz(0);
+        // 0. EEPROMs. Real IP22 hardware has two distinct 93-series serial
+        // EEPROM chips, not one shared part: a CPU-daughtercard chip wired to
+        // the MC (REG_EEROM @ 0x1fa00030 — CPU boot config, incl. CACHSZ_REG),
+        // and a motherboard chip wired to HPC3 (MISC_EEPROM_DATA @
+        // 0x1fbb0008 — NVRAM/env vars/MAC, see Eeprom93c56::backdoor_set_mac).
+        let eeprom_mc = Arc::new(Mutex::new(Eeprom93c56::new()));
+        let eeprom_hpc3 = Arc::new(Mutex::new(Eeprom93c56::with_path(crate::devlog::LogModule::Nveeprom, cfg.nveeprom.clone())));
+        // CACHSZ_REG (word 0x11): secondary cache size in 4KB pages. The PROM reads
+        // it when Config.SC reports no probed L2, which is exactly the case for a
+        // model that has no secondary cache. The EEPROM powers up erased (0xFFFF),
+        // so such a model MUST write 0 here — otherwise the PROM believes in a
+        // 256 MB L2 and IRIX spends the boot flushing a cache that does not exist.
+        // Keyed on the configured CPU, not on a cargo feature: the model is a
+        // runtime choice, so a feature gate here silently stopped firing.
+        let model_has_l2 = cfg_cpu_model.l2_kb > 0;
+        if !model_has_l2 {
+            eeprom_mc.lock().set_cachsz(0);
+        }
 
+        #[cfg(feature = "ci_clock")]
+        let timer_manager = Arc::new(TimerManager::with_clock(crate::clock::Clock::counting()));
+        #[cfg(not(feature = "ci_clock"))]
+        let timer_manager = Arc::new(TimerManager::new());
         // 1. Create all devices first
         // Memory Controller
-        let mc = MemoryController::new(eeprom.clone(), guinness, cfg.banks);
+        let mc_banks: [u32; 4] = cfg.banks[..4].try_into().expect("the MC has four banks");
+        let mc = MemoryController::new_for_profile(
+            eeprom_mc.clone(), guinness, mc_banks, cfg.machine.profile.ip28(), timer_manager.clock().clone());
+        // IP28: IRIX takes the CPU speed from the PROM's `cpufreq` (194, i.e.
+        // a 195 MHz R10000) instead of measuring it, and times with it: UST
+        // assumes Count at half that, and the RPSS cycle counter the MC clock
+        // at the CPU clock over the Config.EC system-clock divisor and the
+        // divider it programs. The generic 33 MHz Count and 50 MHz MC made
+        // UST run at a third of real time (Quake in slow motion) and the
+        // cycle counter at a quarter.
+        //
+        // The board runs SysAD, and so the MC, at a quarter of the CPU clock
+        // (EC 7, 195 / 4 = 48.75 MHz). The PROM and IRIX also size the MC
+        // refresh preload (CTRLD) from EC; with EC 0, which the PROM's
+        // `system` command prints as "?", it came out four times too long and
+        // IRIX warned of an old PROM on every boot.
+        let count_hz = cfg.clock.count_hz(cfg_cpu_model);
+        if cfg.machine.profile.ip28() {
+            // The R10000's Count ticks at half the pipeline clock.
+            mc.set_clock_hz(2 * count_hz / IP28_SYSCLK_DIV);
+        }
 
         // RAM banks sized per config. addr_mask is initialized to mem_size-1;
         // remap_banks() updates it via set_addr_mask() when MEMCFG0/1 are written during POST.
         let banks = [
-            Memory::new(cfg.banks[0].max(1) as usize),
-            Memory::new(cfg.banks[1].max(1) as usize),
-            Memory::new(cfg.banks[2].max(1) as usize),
-            Memory::new(cfg.banks[3].max(1) as usize),
+            RamBank::new(cfg.banks[0].max(1) as usize),
+            RamBank::new(cfg.banks[1].max(1) as usize),
+            RamBank::new(cfg.banks[2].max(1) as usize),
+            RamBank::new(cfg.banks[3].max(1) as usize),
         ];
 
-        // PROM (1MB at 0x1FC00000)
-        let prom = Prom::from_file_or_embedded(&cfg.prom);
+        // PROM (1MB at 0x1FC00000), loaded by the caller.
         let prom_port = prom.get_port();
 
         // Shared atomics — created first so all devices and the display thread use the same Arc.
         // (CPU cycle counter is no longer among these: it lives inline on
         // MipsCore.hot.cycles now, wired into devices via set_cpu_cycles
         // after the executor/CPU exist — see Hot::cycles's doc comment.)
-        let heartbeat     = Arc::new(AtomicU64::new(0)); // activity bits: see Rex3::HB_*
+        let heartbeat     = Arc::new(AtomicU64::new(0)); // activity bits: see crate::status::hb
         let fasttick_count = Arc::new(AtomicU64::new(0)); // CP0 Compare match counter
-        let decoded_count = Arc::new(AtomicU64::new(0)); // pre-decoded instruction count
-        let l1i_hit_count        = Arc::new(AtomicU64::new(0)); // L1-I hit counter
-        let l1i_fetch_count      = Arc::new(AtomicU64::new(0)); // L1-I fetch counter
-        let uncached_fetch_count = Arc::new(AtomicU64::new(0)); // uncached instruction fetches
+        // What every graphics board's status bar reads; the CPU feeds its
+        // fetch counters and the cycle counter is wired in below.
+        let status = crate::status::MachineStatus::new(heartbeat.clone(), fasttick_count.clone());
+        let [decoded_count, l1i_hit_count, l1i_fetch_count, uncached_fetch_count] = status.fetch_counters();
+        let (fatal_tx, fatal_rx) = mpsc::channel::<MachineFatal>();
 
-        // HPC3 (512KB at 0x1FB80000). CI mode skips the SCC TCP backend
-        // bindings so multiple `--ci` instances can coexist.
-        let ioc = if ci_enabled { Ioc::new_ci(guinness) } else { Ioc::new(guinness) };
+        // HPC3 (512KB at 0x1FB80000). The SCC's channels start wired to
+        // nothing; each gets its host end below.
+        let ioc = Ioc::new_for_profile(&timer_manager, guinness, cfg.machine.profile.ip28());
+        ioc.ps2().set_layout(cfg.keyboard);
 
-        // CI mode replaces the default TCP backend on channel B (tty1, the
-        // SGI serial console) with an in-process backend the control socket
-        // drives directly. Channel A (tty2) keeps its default TCP backend.
-        // Must happen before any peripheral `start()` call (which clones the
-        // current backend Arc into the RX/TX threads).
-        let ci_serial = if ci_enabled {
-            let b = Arc::new(crate::z85c30::CiSerialBackend::new());
-            if let Some(path) = cfg.serial_log.as_deref() {
-                if let Err(e) = b.set_log_file(path) {
-                    eprintln!("iris: serial_log: failed to open {}: {}", path, e);
-                } else {
-                    eprintln!("iris: serial console mirroring to {}", path);
-                }
-            }
-            ioc.scc().set_backend_b(b.clone());
-            Some(b)
-        } else {
-            // Non-CI mode: channel B already has its TCP listener on
-            // 127.0.0.1:8881.  If --serial-log was passed, wrap it in a
-            // TeeBackend so guest-emitted bytes get mirrored to the file
-            // in addition to whatever client is attached to the TCP socket.
-            if let Some(path) = cfg.serial_log.as_deref() {
-                let inner = ioc.scc().backend_b();
-                match crate::z85c30::TeeBackend::new(inner, path) {
-                    Ok(tee) => {
-                        ioc.scc().set_backend_b(Arc::new(tee));
-                        eprintln!("iris: serial console mirroring to {}", path);
-                    }
-                    Err(e) => {
-                        eprintln!("iris: serial_log: failed to open {}: {}", path, e);
-                    }
-                }
-            }
-            None
-        };
-        let timer_manager = Arc::new(TimerManager::new());
-        ioc.set_timer_manager(timer_manager.clone());
+        // Channel B is serial1, the console; channel A is serial2. The log is opened here so a stop can flush it.
+        let tag = if guinness { "Indy" } else { "Indigo2" };
+        let serial_log = crate::dev::serial_host::open_log(&cfg, tag);
+        let ci_serial = ci_enabled.then(|| Arc::new(crate::dev::serial_host::CiSerialBackend::new()));
+        let serial = |board, n| crate::dev::serial_dev::connect(&cfg, tag, board, n, ci_serial.as_ref(), serial_log.as_ref());
+        ioc.scc().set_backend_b(serial("SCC channel B", 1)?);
+        ioc.scc().set_backend_a(serial("SCC channel A", 2)?);
         ioc.set_heartbeat(heartbeat.clone());
-        let hpc3 = Hpc3::with_net(eeprom.clone(), ioc.clone(), guinness, heartbeat.clone(), cfg.network(), cfg.no_audio, cfg.audio.clone(), cfg.nvram.clone(), cfg.scsi_deferred_int);
-        hpc3.set_timer_manager(timer_manager.clone());
-
-        // Attach SCSI devices from config (IDs 1–7).
-        let mut scsi_ids: Vec<u8> = cfg.scsi.keys().copied().collect();
-        scsi_ids.sort();
-        // CI mode: isolate each COW overlay under /tmp so an interactive
-        // iris holding {base}.overlay can coexist with any number of `--ci`
-        // processes. Files are kept for post-mortem inspection; cleanup
-        // happens on machine drop below.
-        let ci_pid = std::process::id();
-        // Track the on-disk path of any scratch device so the CI socket can
-        // read/write its bytes directly (Phase 2.4).
-        let mut scratch_path: Option<std::path::PathBuf> = None;
-        for id in scsi_ids {
-            let dev = &cfg.scsi[&id];
-            // DaynaPort SCSI/Link: a network adapter, not storage. None of the
-            // scratch / changer / overlay handling below applies — it has no
-            // image at all.
-            if dev.is_daynaport() {
-                let params = match dev.daynaport_params(id) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        eprintln!("iris: fatal: SCSI ID {}: {}", id, e);
-                        std::process::exit(1);
-                    }
-                };
-                match hpc3.add_scsi_daynaport(id as usize, params) {
-                    Ok(()) => println!(
-                        "iris: DaynaPort SCSI/Link at SCSI ID {} — MAC {}, gateway {} (guest {}/{})",
-                        id, crate::net::mac_str(&params.mac),
-                        params.subnet.gateway_ip, params.subnet.client_ip, params.subnet.netmask),
-                    Err(e) => {
-                        let msg = format!("could not attach DaynaPort to SCSI ID {id}: {e}");
-                        if std::env::var_os("IRIS_NO_EXIT_ON_POWEROFF").is_some() {
-                            eprintln!("iris: warning: {msg}; continuing without SCSI ID {id}");
-                        } else {
-                            eprintln!("iris: fatal: {msg}");
-                            std::process::exit(1);
-                        }
-                    }
-                }
-                continue;
-            }
-            // Scratch volume: pre-create a raw file with a minimal SGI Volume
-            // Header if it doesn't exist. Refuse cdrom/overlay combinations —
-            // scratch must be a host-writable raw file. Default size 64 MB.
-            //
-            // The VH lays out partition 7 ("vol") spanning sectors 8..end and
-            // partition 8 ("vh") spanning sectors 0..7 (the VH itself).
-            // Without a VH, IRIX recognises the device but returns I/O error
-            // on every read because /dev/rdsk/dks0dNvh and /dev/rdsk/dks0dNvol
-            // both consult the partition table at sector 0.
-            //
-            // Convention: host writes payload via scratch-write at offset >=
-            // SCRATCH_PAYLOAD_OFFSET (4096). Guest reads from offset 0 of
-            // /dev/rdsk/dks0dNvol (which maps to sector 8 of the disk by
-            // partition 7's first_block=8).
-            if dev.scratch {
-                if dev.cdrom || dev.overlay {
-                    println!("Note: SCSI ID {}: scratch=true is incompatible with cdrom/overlay; ignoring scratch flag", id);
-                } else {
-                    let path = std::path::Path::new(&dev.path);
-                    if !path.exists() {
-                        let size_mb = dev.size_mb.unwrap_or(64) as u64;
-                        let bytes = size_mb * 1024 * 1024;
-                        match crate::sgi_vh::create_scratch_image(path, bytes) {
-                            Ok(()) => println!("iris: created scratch volume {} ({} MB, with SGI VH)", dev.path, size_mb),
-                            Err(e) => println!("Note: could not create scratch volume {}: {}", dev.path, e),
-                        }
-                    }
-                    if scratch_path.is_some() {
-                        println!("Note: multiple scratch SCSI devices configured; CI socket will use the lowest-id one");
-                    } else {
-                        scratch_path = Some(path.to_path_buf());
-                    }
-                }
-            }
-            let (path, discs) = if dev.cdrom {
-                // Build the changer list, skipping empty paths (an empty path
-                // means "drive present, tray empty" — a valid CD-ROM state
-                // where media is loaded later at runtime).
-                let mut list: Vec<String> = Vec::new();
-                if !dev.path.is_empty() {
-                    list.push(dev.path.clone());
-                }
-                for d in &dev.discs {
-                    if !d.is_empty() && !list.contains(d) {
-                        list.push(d.clone());
-                    }
-                }
-                // Active disc is the first entry, or empty (no media) if none.
-                let active = list.first().cloned().unwrap_or_default();
-                (active, list)
-            } else {
-                (dev.path.clone(), vec![])
-            };
-            let result = if ci_enabled && dev.overlay && !dev.cdrom {
-                let ci_overlay = format!("/tmp/iris-ci-{}-scsi{}.overlay", ci_pid, id);
-                hpc3.add_scsi_device_with_overlay(id as usize, &path, dev.cdrom, discs, dev.overlay, &ci_overlay)
-            } else {
-                hpc3.add_scsi_device(id as usize, &path, dev.cdrom, discs, dev.overlay)
-            };
-            if let Err(e) = result {
-                // A configured disk that won't attach (a CHD path when built
-                // without --features chd, or a disk the macOS sandbox won't let
-                // us read) can't host this device.
-                //
-                // Standalone CLI fails loudly and exits — booting on with a
-                // silently-missing device only yields a confusing PROM "no such
-                // device" later. But an embedder (the GUI sets
-                // IRIS_NO_EXIT_ON_POWEROFF) must never be torn down by the
-                // library: process::exit kills it outright, and panicking can't
-                // be caught either because release builds use panic="abort"
-                // (unwinding across the libchdman/JIT FFI would be UB). So we
-                // skip just this device and boot without it; the GUI's Start
-                // preflight already warns the user about an unreadable disk, and
-                // they can stop, re-pick or detach it, and start again.
-                let msg = format!("could not attach {path} to SCSI ID {id}: {e}");
-                if std::env::var_os("IRIS_NO_EXIT_ON_POWEROFF").is_some() {
-                    eprintln!("iris: warning: {msg}; continuing without SCSI ID {id}");
-                    continue;
-                }
-                eprintln!("iris: fatal: {msg}");
+        ioc.set_clock_ticks(fasttick_count.clone(), status.cpu(0).board_tick_rate());
+        // Attach SCSI devices from config, each at its slot in the slot
+        // list. The disks recorded here, and the scratch volume's path for the CI socket,
+        // come back with it. Disk provenance for snapshot manifests is
+        // captured while the MachineConfig `cfg` is still in scope (it is
+        // shadowed by the CPU config below): the slot (controller * 16 + id,
+        // see `config::scsi_slot`), the configured path and the host file
+        // size.
+        // The buses are filled before the controllers exist and handed to them.
+        let scsi_buses = Hpc3::new_scsi_buses(guinness);
+        let attached = match crate::scsi::attach_from_config(&cfg, None, &resolved, &scsi_buses.iter().collect::<Vec<_>>()) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("iris: fatal: {e}");
                 std::process::exit(1);
             }
+        };
+        let hpc3 = Hpc3::with_net(eeprom_hpc3.clone(), ioc.clone(), guinness, heartbeat.clone(), cfg.network(), cfg.no_audio, cfg.audio(), cfg.nvram.clone(), cfg.rtc_offset, cfg.scsi_deferred_int, scsi_buses, &timer_manager);
+
+        // Backdoor-inject the configured (or default) Ethernet station
+        // address before the CPU ever runs, since real hardware always has
+        // one burned in and there is no user-facing way to set one. Both
+        // NVRAM (Indy) and the motherboard EEPROM (Indigo2) are persisted to
+        // disk (see cfg.nvram / cfg.nveeprom), so both only patch while the
+        // `eaddr` slot is still blank — never clobbers a MAC the guest
+        // already `setenv`'d (Indy) or that a prior run already saved
+        // (Indigo2). A settings block that is still blank apart from that
+        // address then gets the PROM's own defaults (`sgi_nvram`): the PROM
+        // reads the volume for the boot tune before it repairs a bad block,
+        // so a blank one would make the first boot silent.
+        if guinness {
+            hpc3.rtc().backdoor_set_mac_if_blank(cfg.network().mac);
+            hpc3.rtc().initialize_nvram_if_erased(crate::dev::sgi_nvram::REV_IP22);
+        } else {
+            let mut eeprom = eeprom_hpc3.lock();
+            eeprom.backdoor_set_mac_if_blank(cfg.network().mac);
+            let rev = if cfg.machine.profile.ip28() { crate::dev::sgi_nvram::REV_IP28 } else { crate::dev::sgi_nvram::REV_IP22 };
+            eeprom.initialize_if_erased(rev);
         }
 
-        // Disk + nvram provenance for snapshot manifests. Captured here while
-        // the MachineConfig `cfg` is still in scope (it is shadowed by the CPU
-        // config below). Identity is the configured path + host file size.
-        let mut disk_provenance: Vec<DiskRef> = cfg.scsi.iter()
-            .filter(|(_, dev)| !dev.is_daynaport()) // no image behind a DaynaPort
-            .map(|(&id, dev)| {
-                let size_bytes = std::fs::metadata(&dev.path).map(|m| m.len()).unwrap_or(0);
-                DiskRef { id, path: dev.path.clone(), size_bytes }
-            }).collect();
-        disk_provenance.sort_by_key(|d| d.id);
+        // A DaynaPort is built where the gateway is, by Hpc3; a target that
+        // will not attach ends the run (see `attach_from_config`).
+        let daynaports = || -> Result<(), String> {
+            for d in &attached.daynaports {
+                let at = crate::config::scsi_label(d.controller, d.id);
+                match hpc3.add_scsi_daynaport(d.controller, d.id as usize, d.params) {
+                    Ok(()) => println!(
+                        "iris: DaynaPort SCSI/Link at {at} — MAC {}, gateway {} (guest {}/{})",
+                        crate::net::mac_str(&d.params.mac),
+                        d.params.subnet.gateway_ip, d.params.subnet.client_ip, d.params.subnet.netmask),
+                    Err(e) => crate::scsi::attach_failed(format!("could not attach DaynaPort to {at}: {e}"), &at)?,
+                }
+            }
+            Ok(())
+        };
+        if let Err(e) = daynaports() {
+            eprintln!("iris: fatal: {e}");
+            std::process::exit(1);
+        }
+        let scratch_path = attached.scratch;
+        // The Indy and Indigo2 have always listed CD-ROMs beside the disks.
+        let disk_provenance = DiskRef::from_tables(&attached.tables, true);
+        let gio_slots: Vec<(String, crate::slot_path::MachineSlotPath)> = gio.iter()
+            .map(|(slot, c)| (c.spec().name.to_string(), crate::slot_path::MachineSlotPath::root().gio(*slot)))
+            .collect();
         let nvram_provenance = cfg.nvram.clone();
 
-        // REX3 Graphics — Newport only; skipped in headless mode or when XZ board selected
-        let rex3: Option<Arc<Rex3>> = if cfg.headless || cfg.graphics.board != crate::config::GraphicsBoard::Newport {
+        #[cfg(feature = "wgpu")]
+        let resident_gpu = if newport_active
+            && cfg.graphics.raster == crate::config::RasterUnit::Wgpu
+        {
+            let options = crate::wgpu::GpuOptions {
+                backend: cfg.graphics.gpu_backend.clone(),
+                ..Default::default()
+            };
+            let gpu = crate::wgpu::Gpu::new(&options)
+                .map_err(|error| format!("create Newport resident GPU: {error}"))?;
+            if !matches!(gpu.caps.backend, wgpu::Backend::Vulkan | wgpu::Backend::Dx12) {
+                return Err(format!(
+                    "Newport resident GPU resolved graphics.gpu_backend = {:?} to unsupported {:?}; \
+                     use Vulkan or D3D12",
+                    cfg.graphics.gpu_backend, gpu.caps.backend
+                ));
+            }
+            gpu.check().map_err(|error| format!("initialize Newport resident GPU: {error}"))?;
+            eprintln!("iris: Newport resident GPU enabled without CPU fallback: {}", gpu.caps);
+            Some(gpu)
+        } else {
+            None
+        };
+
+        #[cfg(feature = "wgpu")]
+        let resident_mode = match cfg.graphics.newport_wgpu_mode() {
+            crate::config::NewportWgpuMode::Direct =>
+                crate::dev::ng1::rex3::ResidentDisplayMode::DirectWgpu,
+            crate::config::NewportWgpuMode::Readback =>
+                crate::dev::ng1::rex3::ResidentDisplayMode::ReadbackCompatibility,
+        };
+
+        // REX3 Graphics — Newport only; skipped when another board, or none, is selected.
+        let rex3: Option<Arc<Rex3>> = if board != Some(GraphicsBoard::Newport) {
             None
         } else {
-            let r = Arc::new(Rex3::new(heartbeat.clone(), fasttick_count.clone(), decoded_count.clone(), Arc::clone(&l1i_hit_count), Arc::clone(&l1i_fetch_count), Arc::clone(&uncached_fetch_count)));
-            let ioc_clone = ioc.clone();
-            r.set_vblank_callback(Arc::new(move |active| {
-                // Vertical retrace → L1 VERTICAL_RETRACE on Indy; on fullhouse the IOC
-                // fans extio SG_RETRACE into the same L1 bit (see apply_extio_fanout).
-                // GfxDrain0/1 are MAP FIFO-drain feedback — not vblank.
-                ioc_clone.set_interrupt(crate::ioc::IocInterrupt::VerticalRetrace, active);
-            }));
-            let ioc_ff = ioc.clone();
-            r.set_fifo_full_callback(Arc::new(move |active| {
-                ioc_ff.set_interrupt(crate::ioc::IocInterrupt::FifoFull, active);
-            }));
-            let ioc_gfx = ioc.clone();
-            r.set_graphics_callback(Arc::new(move |active| {
-                ioc_gfx.set_interrupt(crate::ioc::IocInterrupt::Graphics, active);
-            }));
-            let ioc_drain = ioc.clone();
-            r.set_gfx_drain_callback(Arc::new(move |active| {
-                if guinness {
-                    // Indy integrated Newport: drain feedback unused on MAP (guinness).
-                    let _ = active;
-                } else {
-                    ioc_drain.set_interrupt(crate::ioc::IocInterrupt::GfxDrain0, active);
+            let r = Rex3::new(status.clone());
+            #[cfg(feature = "wgpu")]
+            let r = {
+                let mut r = r;
+                if let Some(gpu) = &resident_gpu {
+                    r.activate_resident_gpu_for_runtime(Arc::clone(gpu), resident_mode)
+                        .map_err(|error| format!("activate primary Newport resident GPU: {error}"))?;
                 }
-            }));
+                r
+            };
+            let r = Arc::new(r);
+            r.set_fatal_sender(fatal_tx.clone());
+            let wiring = GIO_SLOT_MAP[profile_idx(guinness)][GioSlot::Gfx as usize];
+            r.set_vblank_irq(ioc.irq_line(wiring.retrace));
+            r.set_fifo_full_irq(ioc.irq_line(wiring.fifo_full));
             Some(r)
         };
 
-        let rex3_head1: Option<Arc<Rex3>> = if cfg.headless || cfg.graphics.heads < 2 {
+        let rex3_head1: Option<Arc<Rex3>> = if head != Some(GraphicsBoard::Newport) {
             None
         } else {
-            let r = Arc::new(Rex3::new(heartbeat, fasttick_count.clone(), decoded_count.clone(), Arc::clone(&l1i_hit_count), Arc::clone(&l1i_fetch_count), Arc::clone(&uncached_fetch_count)));
-            let ioc_clone = ioc.clone();
-            r.set_vblank_callback(Arc::new(move |active| {
-                if guinness {
-                    ioc_clone.set_interrupt(crate::ioc::IocInterrupt::GioExp1, active);
-                } else {
-                    // Second Newport @ GIO slot 1: retrace via extio S0 (gc_select=1).
-                    ioc_clone.set_interrupt(crate::ioc::IocInterrupt::GioExp0Retrace, active);
+            let r = Rex3::new(status.clone());
+            #[cfg(feature = "wgpu")]
+            let r = {
+                let mut r = r;
+                if let Some(gpu) = &resident_gpu {
+                    r.activate_resident_gpu_for_runtime(Arc::clone(gpu), resident_mode)
+                        .map_err(|error| format!("activate secondary Newport resident GPU: {error}"))?;
                 }
-            }));
-            let ioc_ff = ioc.clone();
-            r.set_fifo_full_callback(Arc::new(move |active| {
-                ioc_ff.set_interrupt(crate::ioc::IocInterrupt::FifoFull, active);
-            }));
-            let ioc_gfx = ioc.clone();
-            r.set_graphics_callback(Arc::new(move |active| {
-                ioc_gfx.set_interrupt(crate::ioc::IocInterrupt::Graphics, active);
-            }));
+                r
+            };
+            let r = Arc::new(r);
+            r.set_fatal_sender(fatal_tx.clone());
+            r.set_head_index(1);
+            // An Indy baseboard older than revision 4 does not take a second
+            // board: the PROM and IRIX both skip the probe below it.
+            if guinness { ioc.set_board_rev(4); }
+            // Expansion slot 0, the one place IRIX looks for a second board.
+            // On an Indy the slot has one interrupt pin for both sources.
+            let wiring = GIO_SLOT_MAP[profile_idx(guinness)][GioSlot::Exp0 as usize];
+            if wiring.retrace == wiring.fifo_full {
+                let [retrace, fifo] = crate::irq::IrqLine::wired_or(ioc.irq_line(wiring.retrace));
+                r.set_vblank_irq(retrace);
+                r.set_fifo_full_irq(fifo);
+            } else {
+                r.set_vblank_irq(ioc.irq_line(wiring.retrace));
+                r.set_fifo_full_irq(ioc.irq_line(wiring.fifo_full));
+            }
             Some(r)
         };
 
-        // Indy XZ/Elan preview stub — same GIO gfx slot as Newport, no compositor.
-        let xz: Option<Arc<crate::xz::Xz>> = if guinness && cfg.graphics.board == crate::config::GraphicsBoard::Xz {
-            Some(Arc::new(crate::xz::Xz::new()))
-        } else {
-            None
+        // GR2 (XZ / Extreme) in the GIO gfx slot, when the board is selected.
+        let gr2: Option<Arc<crate::dev::gr2::Gr2>> = match board {
+            Some(GraphicsBoard::Xz | GraphicsBoard::Elan | GraphicsBoard::Extreme) => {
+                use crate::dev::gr2::{Gr2, Gr2Variant};
+                // The Indy's XZ has 4 GE7s (libGLcore calls it GR3-Elan);
+                // the Indigo2 sold XZ with 2 and Elan with 4.
+                let variant = match board {
+                    Some(GraphicsBoard::Extreme) => Gr2Variant::Extreme,
+                    Some(GraphicsBoard::Elan) => Gr2Variant::Elan,
+                    _ if guinness => Gr2Variant::Elan,
+                    _ => Gr2Variant::Xz,
+                };
+                let g = Gr2::new(variant, status.clone());
+                // GR2 retrace is GIO interrupt 2 (LIO_GIO_2): on Indigo2 through
+                // the EXTIO SG_RETRACE fan-out, on Indy the direct line. It is a
+                // latch the guest clears (see Ioc::write8/int2_write8), so only
+                // the rising edge is driven from here.
+                let line = if guinness { crate::dev::ioc::IocInterrupt::VerticalRetrace } else { crate::dev::ioc::IocInterrupt::GioSgRetrace };
+                if guinness { ioc.set_gen_cntl_retrace_ack(true); }
+                let ioc_r = ioc.clone();
+                // true = vertical blank starts, false = it ends. On Indigo2,
+                // EXTIO SG_STAT_0 is the board's vertical status level (low in
+                // blank); the PROM and the kernel retrace handler poll it.
+                g.set_retrace_callback(Arc::new(move |vblank| {
+                    if vblank { crate::pf_instant!(crate::perfetto::events::GR2_VBLANK); }
+                    if vblank { ioc_r.set_interrupt(line, true); }
+                    if !guinness { ioc_r.set_ext_io_level(crate::dev::ioc::ext_io_regs::SG_STAT_0, !vblank); }
+                }));
+                Some(g)
+            }
+            _ => None,
         };
 
-        // Indigo2 IMPACT/MGRAS preview — multi-slot GIO stub.
-        let mgras: Option<Arc<crate::mgras::Mgras>> = if !guinness && cfg.impact.any_enabled() {
-            Some(Arc::new(crate::mgras::Mgras::new(&cfg.impact)))
-        } else {
-            None
+        // IMPACT graphics in the GIO graphics slot, and a second in expansion slot 0 on the same three GIO lines
+        // through that slot's pending bits.
+        let impact = |kind, base, irqs| {
+            crate::dev::mgras::Mgras::with_raster_at(kind, base, irqs, status.clone(), cfg.graphics.raster, &cfg.graphics.gpu_backend).unwrap_or_else(|e| {
+                eprintln!("mgras: {e}");
+                std::process::exit(1)
+            })
+        };
+        let mgras: Option<Arc<crate::dev::mgras::Mgras>> = match board {
+            Some(kind @ (GraphicsBoard::SolidImpact | GraphicsBoard::HighImpact | GraphicsBoard::MaxImpact)) => {
+                use crate::dev::ioc::IocInterrupt::{GioSgFifo, GioSgGraphics, GioSgRetrace};
+                Some(impact(kind, crate::dev::mgras::MGRAS_SLOT_GFX_BASE, [ioc.irq_line(GioSgFifo), ioc.irq_line(GioSgGraphics), ioc.irq_line(GioSgRetrace)]))
+            }
+            _ => None,
+        };
+        let mgras_head1: Option<Arc<crate::dev::mgras::Mgras>> = match head {
+            Some(kind @ (GraphicsBoard::SolidImpact | GraphicsBoard::HighImpact | GraphicsBoard::MaxImpact)) => {
+                use crate::dev::ioc::IocInterrupt::{GioS0Fifo, GioS0Graphics, GioS0Retrace};
+                Some(impact(kind, crate::dev::mgras::MGRAS_SLOT_EXP0_BASE, [ioc.irq_line(GioS0Fifo), ioc.irq_line(GioS0Graphics), ioc.irq_line(GioS0Retrace)]))
+            }
+            _ => None,
         };
 
         // N64 development board (Ultra64) — GIO slot 0 at 0x1F400000
-        #[cfg(feature = "ultra64")]
-        let ultra64: Option<Arc<crate::ultra64::Ultra64>> = if cfg.ultra64.enabled {
-            match crate::ultra64::Ultra64::new(ioc.clone()) {
+        let ultra64: Option<Arc<crate::dev::ultra64::Ultra64>> = gio.iter().any(|c| matches!(c.1, Card::Ultra64)).then(|| {
+            match crate::dev::ultra64::Ultra64::new(ioc.irq_line(crate::dev::ioc::IocInterrupt::GioExp0)) {
                 Ok(dev) => Some(Arc::new(dev)),
                 Err(e)  => {
                     eprintln!("ultra64: failed to initialize ({e}); running without N64 dev board");
                     None
                 }
             }
+        }).flatten();
+
+        // VINO (Video-In, No Out) — GIO64 at 0x1F080000
+        let vino = crate::dev::vino::Vino::new();
+        vino.set_irq(ioc.irq_line(crate::dev::ioc::IocInterrupt::VideoVsync));
+
+        // 2. Create Physical Bus with devices
+        // `cfg` is shadowed by MipsCpuConfig further down; grab this first.
+        let cheritest_hook = cfg.cheritest_dump_hook;
+
+        // Bare-metal test device: default off.
+        let testdev = if let Some(dev) = testdev_override {
+            Some(dev)
+        } else if let Some(Card::TestDevice(t)) = gio.iter().map(|c| &c.1).find(|c| matches!(c, Card::TestDevice(_))) {
+            let path = t.dump.clone().unwrap_or_else(|| crate::dev::testdev::DEFAULT_DUMP_PATH.to_string());
+            eprintln!("iris: test device enabled at {:#010x}, dumps to {}",
+                      crate::dev::testdev::TEST_DEV_BASE, path);
+            let run = t.run().expect("validate() checked the run config");
+            Some(Arc::new(crate::dev::testdev::TestDevice::with_run_config(path, run)))
         } else {
             None
         };
 
-        // VINO (Video-In, No Out) — GIO64 at 0x1F080000
-        let vino = crate::vino::Vino::new();
-        {
-            struct VinoIrqAdapter { ioc: crate::ioc::Ioc }
-            impl crate::vino::VinoIrq for VinoIrqAdapter {
-                fn set_interrupt(&self, active: bool) {
-                    self.ioc.set_interrupt(crate::ioc::IocInterrupt::VideoVsync, active);
-                }
-            }
-            vino.set_irq(Arc::new(VinoIrqAdapter { ioc: ioc.clone() }));
-        }
+        let phys = Physical::new(banks.into());
 
-        // 2. Create Physical Bus with devices
-        let phys_raw = Physical::new(
-            banks,
-            rex3.clone(),
-            rex3_head1.clone(),
-            xz.clone(),
-            mgras.clone(),
-            #[cfg(feature = "ultra64")]
+        // virtio devices: GIO expansion slot 0 or 1, on the line the IOC gives
+        // that slot (the Indy's two direct pins, or the Indigo2's EXT_IO
+        // fan-out). They master the bus through `phys`.
+        let virtio_mmio = |name: &str, slot: u8, core| {
+            use crate::dev::ioc::{GIO_SLOT_BASES, IocInterrupt};
+            let slot = if slot == 0 { GioSlot::Exp0 } else { GioSlot::Exp1 };
+            let source = match (guinness, slot) {
+                (true, GioSlot::Exp0) => IocInterrupt::GioExp0,
+                (true, _) => IocInterrupt::GioExp1,
+                (false, s) => GIO_SLOT_MAP[profile_idx(false)][s as usize].retrace,
+            };
+            let base = GIO_SLOT_BASES[slot as usize];
+            eprintln!("iris: {name} at {base:#010x}");
+            let dev = crate::dev::virtio::mmio::VirtioMmio::new(
+                core,
+                ioc.irq_line(source),
+                Arc::new(crate::dev::virtio::BusMemory(phys.clone())),
+            );
+            (Arc::new(dev), base)
+        };
+        let virtio = gio.iter().find_map(|(slot, c)| match c {
+            Card::VirtioSerial(v) => Some(virtio_mmio("virtio-serial", *slot, crate::dev::virtio::console::from_config(v))),
+            _ => None,
+        });
+        let virtio_9p = gio.iter().find_map(|(slot, c)| match c {
+            Card::Virtio9p(v) => Some(virtio_mmio("virtio-9p", *slot, crate::dev::virtio::p9::from_config(v))),
+            _ => None,
+        });
+
+        let board = Arc::new(Ip22Bus::new(phys.clone(), Ip22Devices {
+            rex3: rex3.clone(),
+            rex3_head1: rex3_head1.clone(),
+            gr2: gr2.clone(),
+            mgras: mgras.clone(),
+            mgras_head1: mgras_head1.clone(),
             ultra64,
+            testdev,
+            virtio,
+            virtio_9p,
             vino,
-            mc.clone(),
-            hpc3.clone(),
-            prom_port,
-        );
-
-        // Wrap Physical in Arc
-        let phys = Arc::new(phys_raw);
-
-        // Initialize device map now that Physical is in final location
-        // SAFETY: We have exclusive access since Arc was just created and not shared yet
-        unsafe {
-            let phys_ptr = Arc::as_ptr(&phys) as *mut Physical;
-            (*phys_ptr).init();
-        }
+            eisa: (!guinness).then(|| Arc::new(crate::dev::eisa::Eisa::new())),
+            mc: mc.clone(),
+            hpc3: hpc3.clone(),
+            prom: prom_port,
+        }, cfg.machine.profile.ip28()));
 
         // Connect Physical to MC (for VDMA)
         mc.set_phys(phys.clone());
-        mc.set_ioc(ioc.clone());
+        mc.set_dma_irq(ioc.irq_line(crate::dev::ioc::IocInterrupt::McDma));
 
-        // Wire MEMCFG callback: when MC writes MEMCFG0/1, remap banks in Physical.
-        // SAFETY: Physical is pinned in Arc; remap_banks(&mut self) is only invoked
-        // from the CPU thread (same thread that writes MEMCFG), never concurrently.
+        // Wire MEMCFG callback: when MC writes MEMCFG0/1, remap the banks. Runs
+        // on the one CPU's thread, so there is no other to park.
+        let world = Arc::new(crate::cpu::smp::World::new());
         {
-            let phys_ptr = PhysPtr(Arc::as_ptr(&phys) as *mut Physical);
+            let (board, world) = (Arc::downgrade(&board), world.clone());
             mc.set_memcfg_callback(Box::new(move |addrs| {
-                unsafe { (*phys_ptr.get()).remap_banks(addrs); }
+                if board.upgrade().is_some_and(|board| board.remap_banks(addrs)) {
+                    world.layout_changed();
+                }
             }));
         }
 
         // Fire initial remap using MC's boot-time MEMCFG values
         {
-            let phys_ptr = Arc::as_ptr(&phys) as *mut Physical;
             let (memcfg0, memcfg1) = mc.get_memcfg();
             let addrs = mc.parse_memcfg(memcfg0, memcfg1);
-            unsafe { (*phys_ptr).remap_banks(addrs); }
+            board.remap_banks(addrs);
         }
         
         // Connect HPC3 to System Memory (via Physical)
         hpc3.set_phys(phys.clone());
 
         // Connect VINO to System Memory, install a video source, start DMA.
-        // Source kind + broadcast standard come from `[vino]` in iris.toml.
-        phys.vino.set_phys(phys.clone());
-        let standard = match cfg.vino.standard {
+        // Source kind + broadcast standard come from the `camera` entry at `video`.
+        board.vino.set_phys(phys.clone());
+        if let Some(mgras) = &board.mgras { mgras.set_phys(phys.clone()); }
+        if let Some(mgras) = &board.mgras_head1 { mgras.set_phys(phys.clone()); }
+        // Host GL frames composite straight into the IMPACT framebuffer.
+        #[cfg(feature = "hostgl")]
+        if let Some(mgras) = &board.mgras {
+            iris_hostcall::set_display(Arc::new(crate::dev::mgras::ImpactScreen(mgras.clone())));
+        }
+        #[cfg(feature = "hostgl")]
+        if board.mgras_head1.is_some() {
+            eprintln!("iris: host GL is not available on the IMPACT board in gio0");
+        }
+        let vino = cfg.vino();
+        let standard = match vino.standard {
             crate::config::VinoStandard::Ntsc => crate::video_source::VideoStandard::Ntsc,
             crate::config::VinoStandard::Pal  => crate::video_source::VideoStandard::Pal,
         };
-        let source: Option<Arc<dyn crate::video_source::VideoSource>> = match cfg.vino.source {
+        let source: Option<Arc<dyn crate::video_source::VideoSource>> = match vino.source {
             crate::config::VinoSource::Camera => {
-                #[cfg(feature = "camera")]
                 {
-                    let idx = cfg.vino.camera_index;
-                    match crate::camera::CameraSource::new_with_index(standard, idx) {
+                    let idx = vino.camera_index;
+                    match crate::dev::camera::CameraSource::new_with_index(standard, idx) {
                         Ok(c)  => Some(Arc::new(c)),
                         Err(e) => {
                             eprintln!("VINO: camera {} unavailable ({}); using black source", idx, e);
                             Some(Arc::new(crate::video_source::BlackSource::new(standard)))
                         }
                     }
-                }
-                #[cfg(not(feature = "camera"))]
-                {
-                    eprintln!("VINO: source=\"camera\" set but iris was built without --features camera; using test pattern");
-                    Some(Arc::new(crate::video_source::TestPatternSource::new(standard)))
                 }
             }
             crate::config::VinoSource::TestPattern =>
@@ -598,16 +696,32 @@ impl Machine {
         };
         if let Some(source) = source {
             let adjusted: Arc<dyn crate::video_source::VideoSource> =
-                Arc::new(crate::video_source::CdmcAdjustedSource::new(source, phys.vino.clone()));
-            phys.vino.set_source(adjusted);
-            phys.vino.start();
+                Arc::new(crate::video_source::CdmcAdjustedSource::new(source, board.vino.clone()));
+            board.vino.set_source(adjusted);
+            board.vino.start();
         }
 
-        // 5. CPU config + TLB + Executor
-        let cfg = MipsCpuConfig::indy();
-        let tlb = MipsTlb::new(cfg.tlb_entries);
+        // 5. CPU config + TLB + Executor. The model is a runtime choice, but each
+        //    family monomorphises its own CPU (`crate::cpu::build`) — no per-model branch on the hot path.
         let sysad: Arc<dyn BusDevice> = phys.clone();
-        let mut executor: MipsExecutor<MipsTlb, R4000Cache> = MipsExecutor::new(sysad, tlb, &cfg);
+        let memory = Arc::new(crate::ip22_bus::memory_map(cfg.machine.profile.ip28()));
+        let cfg_ip28 = cfg.machine.profile.ip28();
+        let ids = (cfg.machine.prid, cfg.machine.fpu_prid);
+        // `validate` refused a ratio the part does not run at.
+        let clock_ec = cfg.clock_ec().ok().flatten();
+        macro_rules! build_cpu { ($cache:ty) => {{
+        let cfg = MipsCpuConfig::for_model::<$cache>(memory.clone()).with_prid(cfg_cpu_model.prid());
+        let tlb = MipsTlb::new(cfg.tlb_entries);
+        let mut executor: MipsExecutor<MipsTlb, $cache> = MipsExecutor::new(sysad.clone(), tlb, &cfg);
+        // The MC decodes 32 physical address bits; see `MipsExecutor::phys_mask`.
+        executor.phys_mask = u32::MAX as u64;
+        executor.set_ids(ids.0, ids.1);
+        executor.set_clock_ec(clock_ec);
+        if cfg_ip28 {
+            // R10000 Config.EC (bits 12:9), the SysClk divisor the mode
+            // word latches at reset: 7 is divide by 4.
+            executor.core.cp0_config |= IP28_SYSCLK_EC << 9;
+        }
 
         // Load default symbol maps if they exist
         {
@@ -620,19 +734,19 @@ impl Machine {
             }
         }
 
+        // CP0 Count runs at half the chip's clock unless the user overrode
+        // it via `[clock] fixed_mhz` or the CLI. Must happen
+        // before the core starts executing.
+        executor.core.set_count_hz(count_hz);
+
         // Inject the shared fasttick_count Arc into the executor core before wrapping in MipsCpu.
         // (cycles has no equivalent here — it's inline on MipsCore.hot now.)
         executor.core.fasttick_count = fasttick_count;
         executor.decoded_count       = decoded_count;
         executor.uncached_fetch_count = Arc::clone(&uncached_fetch_count);
-        executor.cache.l1i_hit_count   = Arc::clone(&l1i_hit_count);
-        executor.cache.l1i_fetch_count = Arc::clone(&l1i_fetch_count);
+        executor.cache.set_l1i_counters(Arc::clone(&l1i_hit_count), Arc::clone(&l1i_fetch_count));
         // Re-sync raw pointers after Arc injection (the Arcs above replaced the ones captured in new()).
         executor.rebind_atomic_ptrs();
-
-        // Share count_hz_atomic from MipsCore with Rex3 so the refresh thread can display it.
-        #[cfg(feature = "developer")]
-        if let Some(rex3) = &phys.rex3 { rex3.set_count_hz_atomic(Arc::clone(&executor.core.count_hz_atomic)); }
 
         // Give the core the machine's hptimer manager: CP0 Compare writes
         // arm a one-shot on it that raises IP7 from the timer thread. Safe
@@ -642,21 +756,73 @@ impl Machine {
         // inside the executor's Arc<Mutex<..>>.
         executor.core.set_timer_manager(timer_manager.clone());
 
-        let cpu = Arc::new(MipsCpu::new(executor));
+        Arc::new(MipsCpu::new(executor)) as Arc<dyn crate::cpu::mips_exec::CpuDevice>
+        }}}
 
+        let shadow = cfg.machine.cache.is_shadow(cfg_cpu_model);
+        let cpu: Arc<dyn crate::cpu::mips_exec::CpuDevice> =
+            crate::with_cpu!(cfg_cpu_model, shadow, false, C => build_cpu!(C));
+
+        // The developer status bar shows the CPU's Count rate.
+        status.set_count_hz(cpu.count_hz_atomic());
+
+        world.set_slots(vec![cpu.park_slot()]);
+        // The CPU's pool flushes through this world too: a CPU belongs to one.
+        #[cfg(feature = "jitv2")]
+        cpu.share_jitv2(cpu.jitv2(), world.clone(), 0, 0);
         // Connect CPU to MC and IOC for signaling
-        let cpu_device: Arc<dyn Device> = cpu.clone();
+        let cpu_device: Arc<dyn Device> = cpu.clone().as_device();
         mc.set_cpu(Arc::downgrade(&cpu_device));
         ioc.set_interrupts(cpu.interrupts_ptr());
 
+        // ppmem: the CPU's cache and the JIT read RAM through a cached view of
+        // the window that is the CPU's own, so what the cache holds stays out
+        // of every other master's sight (`PpMemSpace::add_cached_view`). Its
+        // bitmap is published straight into the CPU's inline fields, the
+        // executor's and the cache's, which are at their final addresses by
+        // now; the only writer is this CPU thread's MEMCFG path. A cache with
+        // no bitmap field (the full cache without tcache) returns null, which
+        // the view skips. Physical's direct paths keep the shared window.
+        {
+            use crate::ppmem::MappedMemory;
+            if let Some(sp) = phys.ppmem_space() {
+                let v = sp
+                    .add_cached_view(&[cpu.ppmem_bitmap_ptr(), cpu.tcache_bitmap_ptr()])
+                    .expect("ppmem: the CPU's cached view");
+                unsafe { cpu.set_tcache_window(sp.view_base(v)) };
+                unsafe { cpu.set_cached_view(sp, v) };
+                // The decode cache keys its window pointers on the maps.
+                unsafe { sp.add_key_sink(v, cpu.tcache_key_ptr()) };
+                // Window writes bypass BusDevice, so the cache needs the gen
+                // window to bump page counters itself — otherwise jitv2 keeps
+                // running compiled code for pages the guest has modified.
+                #[cfg(feature = "jitv2")]
+                unsafe { cpu.set_tcache_gen_window(sp.gen_window_base()) };
+            }
+        }
+
         // Wire up the CPU cycle counter for every device that reads it —
-        // Rex3::new/Wd33c93a::new run before the CPU exists, so this can't
-        // be a constructor parameter (see Hot::cycles's doc comment). Must
-        // happen before hpc3.scsi().start() (called later, from
+        // the boards and Wd33c93a::new run before the CPU exists, so this
+        // can't be a constructor parameter (see Hot::cycles's doc comment).
+        // Must happen before hpc3.scsi().start() (called later, from
         // Machine::start) actually spawns the worker thread that reads it.
-        if let Some(rex3) = &phys.rex3 { rex3.set_cpu_cycles(cpu.cycles_ptr()); }
-        if let Some(rex3) = &phys.rex3_head1 { rex3.set_cpu_cycles(cpu.cycles_ptr()); }
+        status.set_cpu_cycles(cpu.cycles_ptr());
+        // Which timer is the clock depends on the kernel: IRIX on the Indy
+        // takes it on CP0 Compare, on the Indigo2 and IP28 from the 8254.
+        // Both count into the CPU's tick counter; each publishes the rate it
+        // was programmed to, and the bar expects their sum.
+        cpu.publish_tick_rate(status.cpu(0).tick_rate());
+        if let Some(td) = &board.testdev { td.attach_core(cpu.core_ptr()); }
+        if cheritest_hook {
+            if board.testdev.is_none() {
+                eprintln!("iris: --cheritest-dump-hook needs --test-device; ignoring");
+            } else {
+                cpu.set_cheritest_dump_hook(true);
+            }
+        }
         hpc3.scsi().set_cpu_cycles(cpu.cycles_ptr());
+        #[cfg(feature = "ci_clock")]
+        timer_manager.clock().set_cpu_cycles(cpu.cycles_ptr());
 
         // Inject the CPU/self handles jitv2's compile-thread worker needs to
         // pause the CPU around its own memory-growth flush (see
@@ -665,80 +831,57 @@ impl Machine {
         // default, so this can only happen here, after `Arc::new(MipsCpu::new(..))`,
         // same reasoning as `mc.set_cpu` right above).
         #[cfg(feature = "jitv2")]
-        {
-            let jit = cpu.jitv2();
-            // Fixed at startup, before the queue ever starts — see
-            // CompileQueue::set_thread_count's own doc comment for why this
-            // can't change at runtime.
-            jit.lock().compile_queue.set_thread_count(jitv2_threads.max(1));
-            jit.lock().compile_queue.set_cpu(Arc::downgrade(&cpu_device));
-            jit.lock().compile_queue.set_owner(Arc::downgrade(&jit));
-            // Threaded compile is the default (`MipsExecutor::jitv2_inline_compile`
-            // starts `false`) — the queue must actually be running or every
-            // compile request silently vanishes (send()s into a consumer
-            // nothing is popping). `j2 inline on` reverses this later by
-            // stopping the queue and reclaiming its Codegen for the inline
-            // path (see that command's own handler).
-            //
-            // EXCEPT under jitv2_lockstep: the dispatch gate forces inline
-            // compile there (see exec_decoded's `inline_compile`), and inline
-            // compile takes the Codegen from `Jitv2::codegen` on every compile.
-            // If the queue owned it instead, inline's `.take()` would get `None`
-            // and NOTHING would ever compile — the whole run silently degrades
-            // to pure interpreter with lockstep never firing (observed: a
-            // lockstep boot showing `codegen owned by async compile thread`,
-            // `compiles: 0`, running at interpreter speed). So leave the queue
-            // stopped under lockstep and keep the Codegen in `Jitv2::codegen`
-            // for inline to use.
-            #[cfg(not(feature = "jitv2_lockstep"))]
-            {
-                let mut guard = jit.lock();
-                // start() now builds its own Codegen internally (no more
-                // shared-arena-across-modes handoff — see CompileQueue::start's
-                // own doc comment) — the idle Jitv2::codegen slot built by
-                // Jitv2::new() stays untouched here, reserved for inline
-                // mode if `j2 inline on` ever switches to it.
-                let stats = guard.stats.clone();
-                let bus: Arc<dyn BusDevice> = phys.clone();
-                guard.compile_queue.start(bus, stats);
-            }
-        }
-
-        // Setup DevLog (must be before Monitor so log command is available)
-        let devlog = crate::devlog::init_devlog();
+        crate::cpu::jitv2::jitv2::attach_pool(&cpu, (jitv2_threads, jitv2_threads_reason), jitv2_compile, phys.clone(), world.clone());
 
         // Setup Monitor
-        let mut monitor = Monitor::new();
-        monitor.register_device(devlog.clone());
-        monitor.register_device(cpu.clone());
+        let monitor = Monitor::new();
+        monitor.register_device(Arc::new(crate::devlog::LogDevice));
+        monitor.register_device(Arc::new(crate::cpu::cpu_monitor::CpuMonitor::new(vec![cpu.clone()])));
         monitor.register_device(Arc::new(mc.clone()));
         monitor.register_device(Arc::new(hpc3.clone()));
         monitor.register_device(phys.clone());
-        if let Some(rex3) = &phys.rex3 { monitor.register_device(rex3.clone()); }
-        if let Some(rex3) = &phys.rex3_head1 { monitor.register_device(rex3.clone()); }
-        if let Some(xz) = &phys.xz { monitor.register_device(xz.clone()); }
-        if let Some(mgras) = &phys.mgras { monitor.register_device(mgras.clone()); }
-        #[cfg(feature = "ultra64")]
-        if let Some(u64) = &phys.ultra64 { monitor.register_device(u64.clone()); }
-        monitor.register_device(Arc::new(phys.vino.clone()));
+        // With two Newport heads each answers `rex SLOT ...`; a bare `rex` is the first.
+        let heads = [(&board.rex3, "gfx"), (&board.rex3_head1, "gio0")]
+            .map(|(r, at)| r.clone().map(|r| (at.parse().expect("a slot path"), r as Arc<dyn Device>)));
+        for d in crate::monitor::commands_by_slot(&resolved.slots, heads.into_iter().flatten().collect()) {
+            monitor.register_device(d);
+        }
+        if let Some(td) = &board.testdev { monitor.register_device(td.clone()); }
+        if let Some(gr2) = &board.gr2 { monitor.register_device(gr2.clone()); }
+        // With two IMPACT boards each answers `mgras SLOT ...`; a bare `mgras` is the first.
+        let impacts = [(&board.mgras, "gfx"), (&board.mgras_head1, "gio0")]
+            .map(|(m, at)| m.clone().map(|m| (at.parse().expect("a slot path"), m as Arc<dyn Device>)));
+        for d in crate::monitor::commands_by_slot(&resolved.slots, impacts.into_iter().flatten().collect()) {
+            monitor.register_device(d);
+        }
+        if let Some(u64) = &board.ultra64 { monitor.register_device(u64.clone()); }
+        if let Some(v) = &board.virtio { monitor.register_device(v.clone()); }
+        if let Some(v) = &board.virtio_9p { monitor.register_device(v.clone()); }
+        monitor.register_device(Arc::new(board.vino.clone()));
+        #[cfg(feature = "perfetto")]
+        {
+            crate::perfetto::set_guest_cycles(Some(cpu.cycles_ptr()));
+            monitor.register_device(Arc::new(crate::perfetto::PerfettoMonitor));
+        }
+        monitor.register_device(status.clone());
         monitor.register_device(crate::perf_monitor::PerfMonitor::new(
             cpu.running_flag(),
             cpu.cycles_ptr(),
-            cpu.fasttick_count.clone(),
-            phys.rex3.clone(),
+            cpu.fasttick_count(),
+            board.rex3.clone(),
             hpc3.hal2().cloned(),
         ));
         let monitor = Arc::new(monitor);
 
         // Register lock monitor device and all component locks
         {
-            use crate::locks::register_lock_fn;
-            let ep = eeprom.clone();
-            register_lock_fn("mc::eeprom", move || ep.is_locked());
+            crate::locks::register_mutex("mc::eeprom", &eeprom_mc);
             mc.register_locks();
             hpc3.register_locks();
-            if let Some(rex3) = &phys.rex3 { rex3.register_locks(); }
-            if let Some(rex3) = &phys.rex3_head1 { rex3.register_locks(); }
+            if let Some(rex3) = &board.rex3 { rex3.register_locks(); }
+            if let Some(rex3) = &board.rex3_head1 { rex3.register_locks(); }
+            if let Some(mgras) = &board.mgras { mgras.register_locks(); }
+            if let Some(mgras) = &board.mgras_head1 { mgras.register_locks(); }
             cpu.register_locks();
         }
         {
@@ -746,55 +889,66 @@ impl Machine {
             unsafe { (*monitor_ptr).register_device(Arc::new(LockMonitor)); }
         }
 
-        let (event_tx, event_rx) = mpsc::sync_channel::<MachineEvent>(4);
+        let (event_tx, event_rx) = MachineEvents::channel(4);
 
         // Give MC and IOC async event senders so they can request hard-reset / power-off.
+        event_tx.set_cpus(world.clone());
         mc.set_event_sender(event_tx.clone());
         ioc.set_event_sender(event_tx.clone());
 
         crate::thread_affinity::init(perf);
 
-        Self {
-            cpu,
-            _phys: phys,
+        let machine = Self {
+            memory,            cpu,
+            board,
             mc,
             hpc3,
             monitor,
+            monitor_port,
             event_tx,
             event_rx: Some(event_rx),
+            fatal_rx: Some(fatal_rx),
+            fatal_fault: None,
             timer_manager,
             ci_serial,
-            last_restore: None,
-            last_restore_checkpoint: None,
+            serial_log,
+            restored: Default::default(),
             scratch_path,
             disks: disk_provenance,
+            gio_slots,
             nvram_path: nvram_provenance,
             display_resolution,
             newport_active,
             fullhouse: !guinness,
-        }
+            controller_slot: None,
+            controller_registered: false,
+            lifecycle: GuestState::Idle,
+        };
+        // A recording opened before `start` saves its starting state here; `start` applies it again.
+        machine.apply_host_display_resolution();
+        Ok(machine)
     }
 
     fn apply_host_display_resolution(&self) {
         if !self.newport_active {
             return;
         }
-        let mode = if self.display_resolution.is_guest() {
-            // Fullhouse + guest-selected resolution: IRIX/PROM may never program VC2
-            // (embedded Indy PROM, gfxinit mismatch). Bootstrap 1280×1024 so the GUI
-            // refresh thread has non-zero dimensions; guest can reprogram VC2 later.
-            if self.fullhouse {
-                crate::vc2_timings::NewportResolution::Res1280x1024
-            } else {
-                return;
+        for (rex3, resolution) in [&self.board.rex3, &self.board.rex3_head1].into_iter().zip(self.display_resolution) {
+            let Some(rex3) = rex3 else { continue };
+            let mode = match (resolution.is_guest(), self.fullhouse) {
+                (false, _) => resolution,
+                // Fullhouse + guest-selected resolution: IRIX/PROM may never program VC2
+                // (embedded Indy PROM, gfxinit mismatch). Bootstrap 1280×1024 so the GUI
+                // refresh thread has non-zero dimensions; guest can reprogram VC2 later.
+                (true, true) => crate::dev::ng1::vc2_timings::NewportResolution::Res1280x1024,
+                (true, false) => continue,
+            };
+            #[cfg(feature = "wgpu")]
+            if rex3.resident_active() {
+                rex3.apply_resident_display_resolution(mode, true)
+                    .unwrap_or_else(|error| panic!("REX3 {error}"));
+                continue;
             }
-        } else {
-            self.display_resolution
-        };
-        if let Some(rex3) = &self._phys.rex3 {
-            rex3.apply_display_resolution(mode);
-        }
-        if let Some(rex3) = &self._phys.rex3_head1 {
             rex3.apply_display_resolution(mode);
         }
     }
@@ -806,38 +960,38 @@ impl Machine {
         self.scratch_path.as_deref()
     }
 
-    /// Briefly stop the machine, run `work`, then restart peripherals and the
-    /// CPU only if it was running before. Used by the scratch-write/read/clear
-    /// CI commands to mutate the scratch file without racing the SCSI device's
-    /// in-flight reads. CPU stays stopped if the harness hasn't called `start`
-    /// yet — a file injected before boot stays injected, the CPU doesn't get
-    /// auto-started.
-    pub fn with_paused<R>(&mut self, work: impl FnOnce() -> R) -> R {
-        let was_running = self.cpu.is_running();
-        self.stop();
-        let r = work();
-        self.restart_peripherals();
-        if was_running {
-            self.cpu.start();
-        }
-        r
-    }
-
     pub fn start(&mut self) {
+        if let Some(fault) = &self.fatal_fault {
+            eprintln!("iris: refusing to start machine after fatal device failure: {fault}");
+            return;
+        }
+        // Publish "starting" before the monitor binds, so a caller that polls
+        // readiness can tell "not started" (Idle) from "startup under way".
+        // Halted -> Starting covers the GUI's Stop then Start; a stored
+        // Running state is impossible (status derives it from the CPU).
+        if let Ok(starting) = self.lifecycle.transition(GuestState::Starting) {
+            self.lifecycle = starting;
+        }
         // Start peripherals
+        self.timer_manager.clock().start();
         self.mc.start();
         self.hpc3.start();
         // Program VC2 before the refresh thread runs so the first frame has size.
         self.apply_host_display_resolution();
-        if let Some(rex3) = &self._phys.rex3 { rex3.start(); }
-        if let Some(rex3) = &self._phys.rex3_head1 { rex3.start(); }
-        #[cfg(feature = "ultra64")]
-        if let Some(u64) = &self._phys.ultra64 { u64.start(); }
+        if let Some(rex3) = &self.board.rex3 { rex3.start(); }
+        if let Some(mgras) = &self.board.mgras { mgras.start_display(); }
+        if let Some(mgras) = &self.board.mgras_head1 { mgras.start_display(); }
+        if let Some(rex3) = &self.board.rex3_head1 { rex3.start(); }
+        if let Some(gr2) = &self.board.gr2 { gr2.start(); }
+        if let Some(u64) = &self.board.ultra64 { u64.start(); }
+        if let Some(v) = &self.board.virtio { v.start(); }
+        if let Some(v) = &self.board.virtio_9p { v.start(); }
 
-        // Monitor server on localhost:8888 — always start, even in CI mode,
-        // so debug helpers (status/regs/bt/dis) stay reachable while iris-ci
-        // drives the serial console.
-        self.monitor.clone().start_server("127.0.0.1:8888".to_string());
+        // Monitor server on localhost (port 8888 unless `monitor_port` says
+        // otherwise) — always start, even in CI mode, so debug helpers
+        // (status/regs/bt/dis) stay reachable while iris-ci drives the serial
+        // console.
+        self.monitor.clone().start_server(format!("127.0.0.1:{}", self.monitor_port));
 
         // CI mode: the harness drives startup via `restore` / `start`. Don't
         // autostart the CPU so the first command finds a quiet machine.
@@ -847,77 +1001,84 @@ impl Machine {
         }
     }
 
+    /// The shared, nullable pointer slot for this Machine, created on first
+    /// use. Must be called while `self` is in its final location (boxed, or on
+    /// `main`'s stack) — the slot records this address.
+    pub(crate) fn machine_slot(&mut self) -> MachineSlot {
+        let ptr = self as *mut Machine as *mut dyn Workstation;
+        let slot = self.controller_slot
+            .get_or_insert_with(|| Arc::new(Mutex::new(MachineRef(ptr))));
+        debug_assert!(std::ptr::addr_eq(slot.lock().0, ptr), "Machine moved after its slot was handed out");
+        slot.clone()
+    }
+
     /// Register a SystemController with the monitor so that `reset`, `save`,
     /// and `load` commands work. Must be called after `Machine::new()` while
     /// `self` is in its final stack location (i.e. before any moves).
     /// Also starts the machine event dispatch thread (HardReset, PowerOff).
     pub fn register_system_controller(&mut self) {
-        // SAFETY: Machine lives for the entire process lifetime (stack in main).
-        // SystemController stops all threads before mutating machine state.
-        // The monitor serializes connections via its devices Mutex.
-        let ptr = self as *const Machine as *mut Machine;
-        let machine_arc = Arc::new(Mutex::new(ptr));
-        let ctrl = Arc::new(SystemController {
-            machine: machine_arc.clone(),
-        });
-        // We need interior mutability to register after construction.
-        // Monitor::register_device takes &mut self, so we use unsafe to call it.
-        // SAFETY: This is called once, before the monitor server thread starts,
-        // while we have exclusive access to Machine.
-        let monitor_ptr = Arc::as_ptr(&self.monitor) as *mut Monitor;
-        unsafe {
-            (*monitor_ptr).register_device(ctrl.clone());
-        }
+        // The controller and the event thread reach this Machine through the
+        // shared slot, which `Drop` nulls: iris-gui drops a Machine on Stop
+        // while the monitor thread (and a connected client) lives on.
+        assert!(!self.controller_registered, "register_system_controller called twice");
+        self.controller_registered = true;
+        let slot = self.machine_slot();
+        crate::workstation::register_system_controller(&self.monitor, slot.clone(), self.event_rx.take());
+        crate::workstation::register_fatal_controller(slot, self.fatal_rx.take());
+    }
 
-        // Spawn the event dispatch thread: receives MachineEvent from devices and
-        // performs the requested system-level action.
-        // Uses the same SystemController (which is Send+Sync via unsafe impls) so it
-        // can stop all threads and mutate machine state safely.
-        if let Some(rx) = self.event_rx.take() {
-            thread::Builder::new().name("machine-events".to_string()).spawn(move || {
-                while let Ok(event) = rx.recv() {
-                    let _ = ctrl.with_machine(|machine| {
-                        match event {
-                            MachineEvent::HardReset => {
-                                println!("Machine: SIN hard reset");
-                                machine.reset();
-                                machine.cpu.start();
-                            }
-                            MachineEvent::PowerOff => {
-                                println!("Machine: soft power-off");
-                                machine.stop();
-                                // Hosts that embed iris as a library (e.g. iris-gui)
-                                // set IRIS_NO_EXIT_ON_POWEROFF=1 so a guest halt
-                                // does not kill the host process.
-                                #[cfg(not(feature = "developer"))]
-                                if std::env::var_os("IRIS_NO_EXIT_ON_POWEROFF").is_none() {
-                                    std::process::exit(0);
-                                }
-                            }
-                        }
-                        Ok(())
-                    });
-                }
-            }).unwrap();
-        }
+    #[cfg(all(test, feature = "wgpu"))]
+    pub(crate) fn take_fatal_receiver_for_test(&mut self) -> Option<mpsc::Receiver<MachineFatal>> {
+        self.fatal_rx.take()
     }
 
     pub fn stop(&mut self) {
         self.cpu.stop();
-        if let Some(rex3) = &self._phys.rex3 { rex3.stop(); }
-        if let Some(rex3) = &self._phys.rex3_head1 { rex3.stop(); }
+        // Graphics last: a board's stop joins its display thread, which can
+        // fail to end, and the disks must be stopped by then.
         self.hpc3.stop();
         self.mc.stop();
-        #[cfg(feature = "ultra64")]
-        if let Some(u64) = &self._phys.ultra64 { u64.stop(); }
+        if let Some(u64) = &self.board.ultra64 { u64.stop(); }
+        if let Some(v) = &self.board.virtio { v.stop(); }
+        if let Some(v) = &self.board.virtio_9p { v.stop(); }
+        if let Some(rex3) = &self.board.rex3 { rex3.stop(); }
+        if let Some(mgras) = &self.board.mgras { mgras.stop_display(); }
+        if let Some(mgras) = &self.board.mgras_head1 { mgras.stop_display(); }
+        if let Some(rex3) = &self.board.rex3_head1 { rex3.stop(); }
+        if let Some(gr2) = &self.board.gr2 { gr2.stop(); }
+        self.timer_manager.clock().stop();
+        // Idle -> Halted is not a lifecycle transition: a machine that was
+        // never started has nothing to halt, and the monitor is not up to ask.
+        if self.lifecycle != GuestState::Idle {
+            self.lifecycle = GuestState::Halted;
+        }
+        // A graceful stop must not lose the final partial line.
+        if let Some(log) = &self.serial_log { log.flush(); }
     }
 
-    pub fn run_console_client() {
+    /// The address this Machine's own monitor is serving on, or None when it
+    /// couldn't bind its port (another iris holding it) or has not started.
+    pub fn memory_map(&self) -> &Arc<crate::memory_map::MemoryMap> {
+        &self.memory
+    }
+
+    pub fn monitor_addr(&self) -> Option<std::net::SocketAddr> {
+        self.monitor.bound_addr()
+    }
+
+    /// The terminal console: relays stdin to the monitor at `addr` and the
+    /// monitor's output to stdout. At a terminal the lines come from a line
+    /// editor (`console_edit`) that completes `monitor`'s command names. When the monitor closes the connection
+    /// (`quit`) `on_eof` ends the process (through
+    /// `workstation::exit_process`, which flushes the disks first), so `addr`
+    /// must be this process's own monitor (`monitor_addr`): another iris's
+    /// would take this one down with it when it quits.
+    pub fn run_console_client(addr: std::net::SocketAddr, monitor: Arc<Monitor>, on_eof: impl FnOnce() + Send + 'static) {
         println!("IRIS: {}", emulator_name());
         println!("Connecting to monitor socket...");
 
         let mut stream = loop {
-            match TcpStream::connect("127.0.0.1:8888") {
+            match TcpStream::connect(addr) {
                 Ok(s) => break s,
                 Err(_) => {
                     thread::sleep(std::time::Duration::from_millis(10));
@@ -926,27 +1087,27 @@ impl Machine {
             }
         };
 
-        let mut socket_reader = stream.try_clone().unwrap();
-        thread::spawn(move || {
-            let mut buf = [0u8; 1024];
-            loop {
-                match socket_reader.read(&mut buf) {
-                    Ok(0) => break, // EOF
-                    Ok(n) => {
-                        print!("{}", String::from_utf8_lossy(&buf[0..n]));
-                        io::stdout().flush().unwrap();
-                    }
-                    Err(_) => break,
-                }
+        // At a terminal the lines come from the line editor, which also prints
+        // the monitor's output; anywhere else (a pipe, /dev/null, a build
+        // without `lineedit`) they are plain lines.
+        #[cfg(feature = "lineedit")]
+        let on_eof = {
+            let once = crate::console_edit::Once::new(on_eof);
+            if let Some(editor) = crate::console_edit::LineEditor::new(monitor) {
+                editor.run(stream, once);
+                return;
             }
-            std::process::exit(0);
-        });
+            move || once.run()
+        };
+        Self::relay_monitor_output(stream.try_clone().unwrap(), on_eof);
 
         let stdin = io::stdin();
         let mut line = String::new();
         loop {
             line.clear();
-            if stdin.read_line(&mut line).is_err() {
+            // Ok(0) is end of input (stdin from /dev/null, say): stop
+            // relaying rather than spin; the monitor's output still prints.
+            if !matches!(stdin.read_line(&mut line), Ok(n) if n > 0) {
                 break;
             }
             if stream.write_all(line.as_bytes()).is_err() {
@@ -955,7 +1116,26 @@ impl Machine {
         }
     }
 
-    pub fn get_ps2(&self) -> Arc<crate::ps2::Ps2Controller> {
+    /// Print what the monitor sends until it closes the connection (`quit`, or
+    /// iris going away), then run `on_eof`.
+    pub(crate) fn relay_monitor_output(mut monitor: TcpStream, on_eof: impl FnOnce() + Send + 'static) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            loop {
+                match monitor.read(&mut buf) {
+                    Ok(0) => break, // EOF
+                    Ok(n) => {
+                        print!("{}", String::from_utf8_lossy(&buf[0..n]));
+                        io::stdout().flush().unwrap();
+                    }
+                    Err(_) => break,
+                }
+            }
+            on_eof();
+        })
+    }
+
+    pub fn get_ps2(&self) -> Arc<crate::dev::ps2::Ps2Controller> {
         self.hpc3.ioc().ps2()
     }
 
@@ -965,12 +1145,37 @@ impl Machine {
         &self.hpc3
     }
 
-    pub fn get_rex3(&self) -> Option<Arc<crate::rex3::Rex3>> {
-        self._phys.rex3.clone()
+    pub fn get_rex3(&self) -> Option<Arc<crate::dev::ng1::rex3::Rex3>> {
+        self.board.rex3.clone()
     }
 
-    pub fn get_rex3_head1(&self) -> Option<Arc<crate::rex3::Rex3>> {
-        self._phys.rex3_head1.clone()
+    pub fn get_rex3_head1(&self) -> Option<Arc<crate::dev::ng1::rex3::Rex3>> {
+        self.board.rex3_head1.clone()
+    }
+
+    /// The graphics board driving the primary display, whichever it is.
+    pub fn get_display(&self) -> Option<Arc<dyn crate::gfx_display::GfxDisplay>> {
+        if let Some(g) = &self.board.gr2 {
+            return Some(g.clone() as Arc<dyn crate::gfx_display::GfxDisplay>);
+        }
+        if let Some(m) = &self.board.mgras {
+            return Some(m.clone() as Arc<dyn crate::gfx_display::GfxDisplay>);
+        }
+        self.board.rex3.clone().map(|r| r as Arc<dyn crate::gfx_display::GfxDisplay>)
+    }
+
+    pub fn get_gr2(&self) -> Option<Arc<crate::dev::gr2::Gr2>> {
+        self.board.gr2.clone()
+    }
+
+    /// Head `n`'s display: head 1 is the second Newport or IMPACT.
+    pub fn display(&self, n: usize) -> Option<Arc<dyn crate::gfx_display::GfxDisplay>> {
+        match n {
+            0 => self.get_display(),
+            1 => self.board.rex3_head1.clone().map(|r| r as Arc<dyn crate::gfx_display::GfxDisplay>)
+                .or_else(|| self.board.mgras_head1.clone().map(|m| m as Arc<dyn crate::gfx_display::GfxDisplay>)),
+            _ => None,
+        }
     }
 
     pub fn get_timer_manager(&self) -> Arc<TimerManager> {
@@ -979,12 +1184,34 @@ impl Machine {
 
     /// Return a type-erased CpuDebug handle for the GDB stub.
     pub fn get_cpu_debug(&self) -> Arc<dyn CpuDebug> {
-        MipsCpuDebugAdapter::new(self.cpu.clone())
+        self.cpu.clone().debug_adapter()
+    }
+
+    /// Load a static ELF32 MSB binary into RAM and set PC to its entry point
+    /// (`--load-elf`, and the monitor's `loadelf`). CPU must be stopped.
+    pub fn load_elf(&self, path: &str) -> Result<String, String> {
+        // Before POST every bank is invalid (MEMCFG0/1 = 0) and writes to RAM
+        // addresses go to UnmappedRam, so map the banks as POST would first.
+        let mapped = self.mc.post_map_banks();
+        let out = self.cpu.load_elf(path)?;
+        Ok(Self::note_banks(mapped, out))
+    }
+
+    /// `load_elf` for an image already in memory — see
+    /// `MipsCpu::load_elf_bytes`. `name` only labels errors.
+    pub fn load_elf_bytes(&self, bytes: &[u8], name: &str) -> Result<String, String> {
+        let mapped = self.mc.post_map_banks();
+        let out = self.cpu.load_elf_bytes(bytes, name)?;
+        Ok(Self::note_banks(mapped, out))
+    }
+
+    fn note_banks(mapped: bool, out: String) -> String {
+        if mapped { format!("  (mapped RAM banks; POST has not run)\n{}", out) } else { out }
     }
 
     /// The in-process serial backend used by `--ci` mode. `None` in
     /// interactive mode.
-    pub fn get_ci_serial(&self) -> Option<Arc<crate::z85c30::CiSerialBackend>> {
+    pub fn get_ci_serial(&self) -> Option<Arc<crate::dev::serial_host::CiSerialBackend>> {
         self.ci_serial.clone()
     }
 
@@ -1002,13 +1229,14 @@ impl Machine {
         self.hpc3.ioc().scc().drain_console()
     }
 
-    /// csh one-liner to (re)mount `/CDROM` for SCSI unit `id` (EFS s7, else iso9660 vol).
-    pub fn irix_cdrom_remount_command(scsi_id: u8) -> String {
+    /// csh one-liner to (re)mount `/CDROM` for drive `16 * controller + id`
+    /// (EFS s7, else iso9660 vol).
+    pub fn irix_cdrom_remount_command(drive: u8) -> String {
+        let (c, id) = (drive / 16, drive % 16);
         format!(
             "umount /CDROM >& /dev/null; \
-             mount -t efs -o ro /dev/dsk/dks0d{id}s7 /CDROM || \
-             mount -t iso9660 /dev/rdsk/dks0d{id}vol /CDROM\n",
-            id = scsi_id
+             mount -t efs -o ro /dev/dsk/dks{c}d{id}s7 /CDROM || \
+             mount -t iso9660 /dev/rdsk/dks{c}d{id}vol /CDROM\n"
         )
     }
 
@@ -1026,6 +1254,10 @@ impl Machine {
     /// `ci_restore`. In `--ci` mode the CPU is not autostarted in `start()`
     /// — the harness drives startup via `restore`.
     pub fn cpu_start(&self) {
+        if let Some(fault) = &self.fatal_fault {
+            eprintln!("iris: refusing to start CPU after fatal device failure: {fault}");
+            return;
+        }
         self.cpu.start();
     }
 
@@ -1037,84 +1269,48 @@ impl Machine {
         self.cpu.is_running()
     }
 
+    /// The kernel's clock-tick counter — CP0 Compare matches, or the IOC's
+    /// 8254 timer 0/1 interrupts when IRIX uses those instead (see
+    /// `Ioc::set_clock_ticks`; the two never both run). Read a delta over wall
+    /// time to get the guest's Hz, the same math the CLI status bar's
+    /// `BarStats::fasttick` uses (`src/disp.rs`).
+    pub fn fasttick_count(&self) -> Arc<AtomicU64> {
+        self.cpu.fasttick_count()
+    }
+
+    /// Where the GIO card of `ty` sits, if there is one.
+    fn gio_at(&self, ty: &str) -> Option<&crate::slot_path::MachineSlotPath> {
+        self.gio_slots.iter().find(|(t, _)| t == ty).map(|(_, at)| at)
+    }
+
+    /// Every SCSI bus on the board: the first controller's, and the second's
+    /// on a Fullhouse Indigo2.
+    pub(crate) fn scsi_buses(&self) -> Vec<&crate::scsi::ScsiBus> {
+        use crate::scsi_monitor::ScsiTargets;
+        let mut v = vec![self.hpc3.scsi().scsi_bus()];
+        v.extend(self.hpc3.scsi1().map(|c| c.scsi_bus()));
+        v
+    }
+
     /// Number of attached CHD disks whose `.diff.chd` holds changes pending a
     /// fold-back into the base on a clean shutdown (the "Synchronizing disks"
     /// step). 0 means a clean exit needs no disk sync.
     pub fn pending_chd_sync_count(&self) -> usize {
-        self.hpc3.scsi().pending_chd_sync_count()
+        self.scsi_buses().iter().map(|b| b.pending_chd_sync_count()).sum()
     }
 
-    /// Fold every pending CHD diff back into its base, preserving compression.
+    /// Fold pending CHD diffs back into their bases, preserving compression.
+    /// `only` limits it to one SCSI id; `None` means all.
     /// Call only after the guest has stopped (so disk I/O is quiesced).
     /// `progress(done, total, fraction)` drives a UI; `cancel()` aborts cleanly,
     /// leaving un-synced bases+diffs intact. Returns the count synced.
     pub fn sync_chd_disks(
         &self,
+        only: Option<usize>,
         progress: &mut dyn FnMut(usize, usize, f32),
         cancel: &dyn Fn() -> bool,
     ) -> std::io::Result<usize> {
-        self.hpc3.scsi().sync_chd_disks(progress, cancel)
-    }
-
-    /// Cumulative count of guest-originated Ethernet frames the NAT engine has
-    /// processed. Monotonic for the life of the machine; an embedder samples the
-    /// delta to tell whether the guest's internal networking is alive.
-    pub fn net_guest_frames(&self) -> u64 {
-        self.hpc3.seeq().nat_control().guest_frames()
-    }
-
-    /// NAT addresses the emulator hands the guest: (ec0 client IP, gateway IP,
-    /// netmask) — the source of truth for what the guest's ec0 should be.
-    pub fn nat_expected(&self) -> (std::net::Ipv4Addr, std::net::Ipv4Addr, std::net::Ipv4Addr) {
-        self.hpc3.seeq().gateway_addrs()
-    }
-
-    /// The guest's own source IP as last seen on the wire (None if no frame has
-    /// revealed one yet). Captured passively, so it works even when the guest's
-    /// networking is misconfigured and nothing routes.
-    pub fn net_observed_guest_ip(&self) -> Option<std::net::Ipv4Addr> {
-        self.hpc3.seeq().nat_control().observed_guest_ip()
-    }
-
-    /// The guest's likely default gateway, inferred passively from the in-subnet
-    /// address it keeps ARP-ing for but can't resolve. None if none seen.
-    pub fn net_observed_gateway(&self) -> Option<std::net::Ipv4Addr> {
-        self.hpc3.seeq().nat_control().observed_gateway()
-    }
-
-    /// Live status of the PCAP bridged-capture backend. `Inactive` unless this is
-    /// a `--features pcap` build whose active machine uses `mode = "pcap"`; goes
-    /// `PermissionDenied` when the raw capture can't be opened for lack of
-    /// privilege, which the GUI turns into an "Enable packet capture" prompt.
-    pub fn net_pcap_status(&self) -> crate::net::PcapStatus {
-        self.hpc3.seeq().nat_control().pcap_status()
-    }
-
-    /// Move the running NAT onto a new subnet without a reboot: the NAT thread
-    /// swaps its `(gateway, client, netmask)` and flushes connection state on
-    /// its next loop. Typically gateway = network+1, client = network+2.
-    pub fn set_nat_subnet(&self, gateway: std::net::Ipv4Addr, client: std::net::Ipv4Addr, netmask: std::net::Ipv4Addr) {
-        self.hpc3.seeq().nat_control().request_subnet(gateway, client, netmask);
-    }
-
-    /// Tell the NAT engine the host's own IPv4 networks `(network, prefix)` so it
-    /// won't adopt a guest subnet that overlaps them (which would shadow the
-    /// host's real LAN). The embedder gathers these from the host interfaces.
-    pub fn set_host_nets(&self, nets: Vec<(std::net::Ipv4Addr, u8)>) {
-        self.hpc3.seeq().nat_control().set_host_nets(nets);
-    }
-
-    /// Replace the running NAT's inbound port-forward rules without a reboot;
-    /// the NAT thread rebinds its host listeners on its next loop.
-    pub fn set_port_forwards(&self, rules: Vec<crate::config::PortForwardConfig>) {
-        self.hpc3.seeq().nat_control().set_port_forwards(rules);
-    }
-
-    /// Change the PCAP bridged host interface (`None` = auto-pick) on a running
-    /// machine without rebooting the guest: the PcapEngine reopens its capture on
-    /// the new NIC. No-op in NAT mode.
-    pub fn set_pcap_interface(&self, iface: Option<String>) {
-        self.hpc3.seeq().nat_control().request_pcap_interface(iface);
+        crate::scsi::ScsiBus::sync_chd_disks(&self.scsi_buses(), only, progress, cancel)
     }
 
     /// Step the CPU `n` instructions in-line on the calling thread, with all
@@ -1126,7 +1322,7 @@ impl Machine {
     }
 
     /// Snapshot the deterministic-from-state CPU registers.
-    pub fn cpu_state_digest(&self) -> Result<crate::mips_exec::CpuStateDigest, String> {
+    pub fn cpu_state_digest(&self) -> Result<crate::cpu::mips_exec::CpuStateDigest, String> {
         self.cpu.state_digest()
     }
 
@@ -1141,14 +1337,14 @@ impl Machine {
     /// Restore CPU registers from a `CpuStateDigest` — see
     /// `MipsCpu::restore_state_digest`'s doc comment.
     #[cfg(feature = "developer")]
-    pub fn cpu_restore_state_digest(&self, digest: &crate::mips_exec::CpuStateDigest) -> Result<(), String> {
+    pub fn cpu_restore_state_digest(&self, digest: &crate::cpu::mips_exec::CpuStateDigest) -> Result<(), String> {
         self.cpu.restore_state_digest(digest)
     }
 
     /// Force `cp0_count`/`count_hz` to a reference digest's values — see
     /// `MipsCpu::fixup_cp0_count`'s doc comment.
     #[cfg(feature = "developer")]
-    pub fn cpu_fixup_cp0_count(&self, digest: &crate::mips_exec::CpuStateDigest) -> Result<(), String> {
+    pub fn cpu_fixup_cp0_count(&self, digest: &crate::cpu::mips_exec::CpuStateDigest) -> Result<(), String> {
         self.cpu.fixup_cp0_count(digest)
     }
 
@@ -1174,263 +1370,60 @@ impl Machine {
         self.cpu.set_hw_read_fixup_replay(fixups)
     }
 
-    /// Full rewind: load the named snapshot, which now captures the COW
-    /// overlay too so the filesystem state is deterministic per snapshot.
-    /// The CPU resumes automatically (load_snapshot restarts it). After the
-    /// load, an in-memory checkpoint of the just-restored state is taken so
-    /// the next `ci_rollback` can run without touching disk.
-    pub fn ci_restore(&mut self, name: &str) -> Result<(), String> {
-        // Clear any leftover serial bytes from the previous run so the
-        // next command doesn't see stale output.
-        if let Some(ci) = &self.ci_serial {
-            ci.reset();
-        }
-
-        self.load_snapshot(name)?;
-        self.last_restore = Some(name.to_string());
-        // Capture the rollback checkpoint. If this fails, the restore still
-        // succeeded — rollback will fall back to the disk path.
-        match self.capture_rollback_checkpoint(name) {
-            Ok(cp) => self.last_restore_checkpoint = Some(cp),
-            Err(e) => {
-                eprintln!("ci_restore: rollback checkpoint capture failed: {} — rollback will use the disk path", e);
-                self.last_restore_checkpoint = None;
-            }
-        }
-        Ok(())
+    #[cfg(feature = "wgpu")]
+    fn capture_resident_checkpoint(rex: Option<&Rex3>) -> Result<Option<ResidentCheckpoint>, String> {
+        rex.filter(|rex| rex.resident_active())
+            .map(|rex| rex.snapshot_resident_checkpoint().map_err(|error| error.to_string()))
+            .transpose()
     }
 
-    /// Roll back to the state captured at the last `ci_restore`. Uses the
-    /// in-memory checkpoint when present; falls back to a disk reload if it's
-    /// absent (legacy snapshot loaded outside CI, or capture failed).
-    pub fn ci_rollback(&mut self) -> Result<(), String> {
-        if let Some(ci) = &self.ci_serial {
-            ci.reset();
-        }
-
-        // Take the checkpoint out so the apply path can hold &cp without
-        // borrowing self at the same time. Restored after apply so repeated
-        // rollbacks work.
-        let cp = match self.last_restore_checkpoint.take() {
-            Some(cp) => cp,
-            None => {
-                let name = self.last_restore.clone()
-                    .ok_or_else(|| "no previous restore to roll back to".to_string())?;
-                eprintln!("ci_rollback: no in-memory checkpoint — falling back to disk reload");
-                return self.ci_restore(&name);
-            }
-        };
-        let result = self.apply_rollback_checkpoint(&cp);
-        self.last_restore_checkpoint = Some(cp);
-        result
-    }
-
-    /// Capture in-memory state for fast rollback. Stops the CPU briefly.
-    fn capture_rollback_checkpoint(&mut self, name: &str) -> Result<RollbackCheckpoint, String> {
+    /// The machine as it is, for `j2 trace` and `j2 replay` to rewind to: SCSI registers, not
+    /// disk contents. Leaves it stopped, as the restore that follows wants.
+    pub(crate) fn capture_live_checkpoint(&mut self) -> crate::snapshot::Image<'static> {
         self.stop();
-
-        let cpu = self.cpu.save_state();
-        let mc = self.mc.save_state();
-        let ioc = self.hpc3.ioc().save_state();
-        let scc = self.hpc3.ioc().scc().save_state();
-        let pit = self.hpc3.ioc().pit().save_state();
-        let ps2 = self.hpc3.ioc().ps2().save_state();
-        let rtc = self.hpc3.rtc().save_state();
-        let eeprom = self.hpc3.eeprom().lock().save_state_owned();
-        let scsi = self.hpc3.scsi().save_state();
-        let seeq = self.hpc3.seeq().save_state();
-        let hpc3 = self.hpc3.save_state();
-        let rex3 = self._phys.rex3.as_ref().map(|r| r.save_state());
-        let rex3_head1 = self._phys.rex3_head1.as_ref().map(|r| r.save_state());
-
-        let bank_words: [Vec<u32>; 4] = [
-            self._phys.snapshot_bank_inmem(0),
-            self._phys.snapshot_bank_inmem(1),
-            self._phys.snapshot_bank_inmem(2),
-            self._phys.snapshot_bank_inmem(3),
-        ];
-
-        let framebuffers = self._phys.rex3.as_ref()
-            .map(|r| r.snapshot_framebuffers_inmem());
-
-        // Re-read cow.toml so rollback knows which dirty sectors to import
-        // back. The file was just consumed by load_snapshot but it's tiny and
-        // re-reading from page cache is cheap (~µs).
-        let overlay_dir = std::path::PathBuf::from("saves").join(name);
-        let snap = Snapshot::new(&overlay_dir);
-        let mut overlay_sets: Vec<(usize, Vec<u64>)> = Vec::new();
-        if let Ok(cow_toml) = snap.read_toml("cow.toml") {
-            if let Some(tbl) = cow_toml.as_table() {
-                for (k, v) in tbl {
-                    let Some(id_str) = k.strip_prefix("scsi") else { continue };
-                    let Ok(id) = id_str.parse::<usize>() else { continue };
-                    let Some(arr) = v.as_array() else { continue };
-                    let dirty: Vec<u64> = arr.iter()
-                        .filter_map(|x| x.as_integer().map(|i| i as u64))
-                        .collect();
-                    overlay_sets.push((id, dirty));
-                }
-            }
-        }
-
-        self.restart_peripherals();
-        self.cpu.start();
-
-        Ok(RollbackCheckpoint {
-            overlay_dir,
-            overlay_sets,
-            bank_words,
-            framebuffers,
-            cpu, mc, ioc, scc, pit, ps2, rtc, eeprom, scsi, seeq, hpc3, rex3, rex3_head1,
-        })
+        self.capture_image().unwrap_or_else(|error| panic!("{error}"))
     }
 
-    /// Apply an in-memory checkpoint, restoring the guest to the state at
-    /// the moment of capture. Skips disk IO and TOML string-parsing.
-    fn apply_rollback_checkpoint(&mut self, cp: &RollbackCheckpoint) -> Result<(), String> {
+    /// Put back a checkpoint of [`Machine::capture_live_checkpoint`]. The peripherals run on and
+    /// the CPU stays stopped, for the caller's inline single-stepping.
+    pub(crate) fn restore_live_checkpoint(&mut self, cp: &crate::snapshot::Image) -> Result<(), String> {
         self.stop();
-        self.power_on_devices();
-
-        self.cpu.load_state(&cp.cpu)?;
-        self.mc.load_state(&cp.mc)?;
-        self.hpc3.ioc().load_state(&cp.ioc)?;
-        self.hpc3.ioc().scc().load_state(&cp.scc)?;
-        self.hpc3.ioc().pit().load_state(&cp.pit)?;
-        self.hpc3.ioc().ps2().load_state(&cp.ps2)?;
-        self.hpc3.rtc().load_state(&cp.rtc)?;
-        self.hpc3.eeprom().lock().load_state_mut(&cp.eeprom)?;
-        self.hpc3.scsi().load_state(&cp.scsi)?;
-        self.hpc3.seeq().load_state(&cp.seeq)?;
-        self.hpc3.load_state(&cp.hpc3)?;
-        if let (Some(rex3), Some(rex3_toml)) = (&self._phys.rex3, &cp.rex3) {
-            rex3.load_state(rex3_toml)?;
-        }
-        if let (Some(rex3), Some(rex3_toml)) = (&self._phys.rex3_head1, &cp.rex3_head1) {
-            rex3.load_state(rex3_toml)?;
-        }
-
-        for (i, words) in cp.bank_words.iter().enumerate() {
-            self._phys.restore_bank_inmem(i, words);
-        }
-        if let (Some(rex3), Some((rgb, aux))) = (&self._phys.rex3, &cp.framebuffers) {
-            rex3.restore_framebuffers_inmem(rgb, aux);
-        }
-
-        // Reflink the overlay back into place. saves/<name>/scsi*.overlay is
-        // unchanged by guest writes (writes go to the live overlay), so this
-        // can re-import directly.
-        self.hpc3.scsi().import_overlays(&cp.overlay_dir, &cp.overlay_sets)
-            .map_err(|e| format!("rollback: COW overlay import: {}", e))?;
-
-        self.restart_peripherals();
-        self.cpu.start();
-        Ok(())
-    }
-
-    /// Capture a `LiveCheckpoint` from the machine's current running state —
-    /// see that struct's doc comment for how this differs from
-    /// `capture_rollback_checkpoint` (no SCSI/overlay capture; no on-disk
-    /// snapshot name involved at all). Leaves the whole machine stopped on
-    /// return (CPU and peripherals) — every real caller immediately follows
-    /// this with a `restore_live_checkpoint` call anyway (which restarts
-    /// peripherals itself, CPU staying parked for inline single-stepping —
-    /// see its own doc comment), so there's no need to restart anything
-    /// here just to have it stopped again a moment later.
-    pub(crate) fn capture_live_checkpoint(&mut self) -> LiveCheckpoint {
-        self.stop();
-
-        let cpu = self.cpu.save_state();
-        let mc = self.mc.save_state();
-        let ioc = self.hpc3.ioc().save_state();
-        let scc = self.hpc3.ioc().scc().save_state();
-        let pit = self.hpc3.ioc().pit().save_state();
-        let ps2 = self.hpc3.ioc().ps2().save_state();
-        let rtc = self.hpc3.rtc().save_state();
-        let eeprom = self.hpc3.eeprom().lock().save_state_owned();
-        let seeq = self.hpc3.seeq().save_state();
-        let hpc3 = self.hpc3.save_state();
-        let rex3 = self._phys.rex3.as_ref().map(|r| r.save_state());
-        let rex3_head1 = self._phys.rex3_head1.as_ref().map(|r| r.save_state());
-
-        let bank_words: [Vec<u32>; 4] = [
-            self._phys.snapshot_bank_inmem(0),
-            self._phys.snapshot_bank_inmem(1),
-            self._phys.snapshot_bank_inmem(2),
-            self._phys.snapshot_bank_inmem(3),
-        ];
-
-        let framebuffers = self._phys.rex3.as_ref()
-            .map(|r| r.snapshot_framebuffers_inmem());
-
-        // Deliberately NOT restart_peripherals()/cpu.start() here — see this
-        // function's own doc comment.
-
-        LiveCheckpoint {
-            bank_words,
-            framebuffers,
-            cpu, mc, ioc, scc, pit, ps2, rtc, eeprom, seeq, hpc3, rex3, rex3_head1,
-        }
-    }
-
-    /// Restore a `LiveCheckpoint` captured by `capture_live_checkpoint`.
-    /// Does not touch SCSI controller state or disk contents at all — see
-    /// `LiveCheckpoint`'s doc comment. Leaves the CPU thread stopped on
-    /// return (so a caller doing its own inline single-stepping via
-    /// `cpu_step_one_inline_counting_instructions` doesn't race a
-    /// free-running CPU thread for the executor lock), but restarts
-    /// MC/HPC3/REX3 before returning — the full `self.stop()` below is only
-    /// needed transiently, to safely load device state without a live
-    /// device thread mutating it mid-load; there's no reason to leave
-    /// peripherals stopped after that's done, and every prior version of
-    /// this function that did was a real, repeatedly-hit bug (the rest of
-    /// the monitor console — symbol lookups, device register reads —
-    /// stayed unresponsive after every `jitcheck` for no reason).
-    pub(crate) fn restore_live_checkpoint(&mut self, cp: &LiveCheckpoint) -> Result<(), String> {
-        self.stop();
-
-        self.cpu.load_state(&cp.cpu)?;
-        self.mc.load_state(&cp.mc)?;
-        self.hpc3.ioc().load_state(&cp.ioc)?;
-        self.hpc3.ioc().scc().load_state(&cp.scc)?;
-        self.hpc3.ioc().pit().load_state(&cp.pit)?;
-        self.hpc3.ioc().ps2().load_state(&cp.ps2)?;
-        self.hpc3.rtc().load_state(&cp.rtc)?;
-        self.hpc3.eeprom().lock().load_state_mut(&cp.eeprom)?;
-        self.hpc3.seeq().load_state(&cp.seeq)?;
-        self.hpc3.load_state(&cp.hpc3)?;
-        if let (Some(rex3), Some(rex3_toml)) = (&self._phys.rex3, &cp.rex3) {
-            rex3.load_state(rex3_toml)?;
-        }
-        if let (Some(rex3), Some(rex3_toml)) = (&self._phys.rex3_head1, &cp.rex3_head1) {
-            rex3.load_state(rex3_toml)?;
-        }
-
-        for (i, words) in cp.bank_words.iter().enumerate() {
-            self._phys.restore_bank_inmem(i, words);
-        }
-        if let (Some(rex3), Some((rgb, aux))) = (&self._phys.rex3, &cp.framebuffers) {
-            rex3.restore_framebuffers_inmem(rgb, aux);
-        }
-
-        // Peripherals back up; CPU deliberately left stopped — see this
-        // function's own doc comment.
+        self.apply_image(cp)?;
         self.restart_peripherals();
         Ok(())
     }
 
-    /// Restart peripherals (MC, HPC3, REX3) without restarting the monitor server.
+    /// Restart everything `stop` stopped, less the CPU, without restarting the
+    /// monitor server.
     fn restart_peripherals(&mut self) {
+        if let Some(fault) = &self.fatal_fault {
+            eprintln!("iris: refusing to restart peripherals after fatal device failure: {fault}");
+            return;
+        }
+        self.timer_manager.clock().start();
         self.mc.start();
         self.hpc3.start();
-        if let Some(rex3) = &self._phys.rex3 { rex3.start(); }
-        if let Some(rex3) = &self._phys.rex3_head1 { rex3.start(); }
+        // A board whose resident raster has faulted panics in `start`; a failed save restarts too.
+        #[cfg(feature = "wgpu")]
+        let faulted = |r: &Rex3| r.resident_fault().is_some();
+        #[cfg(not(feature = "wgpu"))]
+        let faulted = |_: &Rex3| false;
+        if let Some(rex3) = self.board.rex3.as_ref().filter(|r| !faulted(r)) { rex3.start(); }
+        if let Some(mgras) = &self.board.mgras { mgras.start_display(); }
+        if let Some(mgras) = &self.board.mgras_head1 { mgras.start_display(); }
+        if let Some(rex3) = self.board.rex3_head1.as_ref().filter(|r| !faulted(r)) { rex3.start(); }
+        if let Some(gr2) = &self.board.gr2 { gr2.start(); }
+        if let Some(u64) = &self.board.ultra64 { u64.start(); }
+        if let Some(v) = &self.board.virtio { v.start(); }
+        if let Some(v) = &self.board.virtio_9p { v.start(); }
     }
 
     /// Helper to power-on reset all devices.
     /// Must be called with threads stopped.
     fn power_on_devices(&mut self) {
+        self.event_tx.powered_on();
         self.cpu.power_on();
-        self._phys.reset_memory();
+        self.board.phys.reset_memory();
         self.mc.power_on();
         self.hpc3.ioc().power_on();
         // SCC: clears channel regs; backend socket kept alive so console survives.
@@ -1445,13 +1438,18 @@ impl Machine {
         self.hpc3.eeprom().lock().power_on();
         // SCSI: execute hardware reset sequence.
         self.hpc3.scsi().power_on();
+        if let Some(dev) = self.hpc3.scsi1() { dev.power_on(); }
         // Seeq/Ethernet: reset regs + signal NAT flush.
         self.hpc3.seeq().power_on();
         // HAL2: reset all audio registers and channel state (timers already stopped).
         if let Some(hal2) = self.hpc3.hal2() { hal2.power_on(); }
         self.hpc3.power_on();
-        if let Some(rex3) = &self._phys.rex3 { rex3.power_on(); }
-        if let Some(rex3) = &self._phys.rex3_head1 { rex3.power_on(); }
+        if let Some(rex3) = &self.board.rex3 { rex3.power_on(); }
+        if let Some(rex3) = &self.board.rex3_head1 { rex3.power_on(); }
+        if let Some(gr2) = &self.board.gr2 { gr2.power_on(); }
+        if let Some(td) = &self.board.testdev { td.power_on(); }
+        if let Some(v) = &self.board.virtio { v.power_on(); }
+        if let Some(v) = &self.board.virtio_9p { v.power_on(); }
         self.apply_host_display_resolution();
     }
 
@@ -1459,6 +1457,10 @@ impl Machine {
     /// The CPU is left stopped — the monitor `run` command (or debugger) should start it.
     pub fn reset(&mut self) {
         self.stop();
+        if let Some(fault) = &self.fatal_fault {
+            eprintln!("iris: refusing to reset machine after fatal device failure: {fault}");
+            return;
+        }
 
         self.power_on_devices();
 
@@ -1466,467 +1468,1221 @@ impl Machine {
         self.restart_peripherals();
     }
 
-    /// Save full machine snapshot to `saves/<name>/`.
-    pub fn save_snapshot(&mut self, name: &str) -> Result<(), String> {
-        self.stop();
-
-        let dir = std::path::PathBuf::from("saves").join(name);
-        let snap = Snapshot::new(&dir);
-        snap.ensure_dir().map_err(|e| e.to_string())?;
-
-        // Write the manifest first so `read_manifest` succeeds even if a later
-        // step crashes — the partial snapshot is at least diagnosable.
-        let mut manifest = Manifest::for_current_save();
-        manifest.parent = self.last_restore.clone();
-        // Provenance: which disks + nvram this state was captured against, so a
-        // later restore can refuse a mismatched base disk / build. (features are
-        // filled by for_current_save.)
-        manifest.disks = self.disks.clone();
-        manifest.nvram = Some(self.nvram_path.clone());
-        snap.write_manifest(&manifest).map_err(|e| e.to_string())?;
-        let sv = manifest.schema_version;
-
-        // Device state — schema_version=2 writes *.bin (postcard-encoded
-        // BinValue tree); legacy writes *.toml. write_state encapsulates the
-        // choice so this orchestrator stays format-agnostic.
-        snap.write_state("cpu",    &self.cpu.save_state(),                         sv).map_err(|e| e.to_string())?;
-        snap.write_state("mc",     &self.mc.save_state(),                          sv).map_err(|e| e.to_string())?;
-        snap.write_state("ioc",    &self.hpc3.ioc().save_state(),                  sv).map_err(|e| e.to_string())?;
-        snap.write_state("scc",    &self.hpc3.ioc().scc().save_state(),            sv).map_err(|e| e.to_string())?;
-        snap.write_state("pit",    &self.hpc3.ioc().pit().save_state(),            sv).map_err(|e| e.to_string())?;
-        snap.write_state("ps2",    &self.hpc3.ioc().ps2().save_state(),            sv).map_err(|e| e.to_string())?;
-        snap.write_state("rtc",    &self.hpc3.rtc().save_state(),                  sv).map_err(|e| e.to_string())?;
-        snap.write_state("eeprom", &self.hpc3.eeprom().lock().save_state_owned(),  sv).map_err(|e| e.to_string())?;
-        snap.write_state("scsi",   &self.hpc3.scsi().save_state(),                 sv).map_err(|e| e.to_string())?;
-        snap.write_state("seeq",   &self.hpc3.seeq().save_state(),                 sv).map_err(|e| e.to_string())?;
-        snap.write_state("hpc3",   &self.hpc3.save_state(),                        sv).map_err(|e| e.to_string())?;
-
-        // REX3 (optional — absent in headless config). Framebuffers are
-        // included in the chunks manifest below for v3+; v2 wrote them as
-        // standalone .bin files.
-        if let Some(rex3) = &self._phys.rex3 {
-            snap.write_state("rex3", &rex3.save_state(), sv).map_err(|e| e.to_string())?;
-            if sv < 3 {
-                rex3.save_framebuffers(&snap.dir).map_err(|e| e.to_string())?;
-            }
-        }
-        if let Some(rex3) = &self._phys.rex3_head1 {
-            snap.write_state("rex3_head1", &rex3.save_state(), sv).map_err(|e| e.to_string())?;
-            if sv < 3 {
-                let dir = &snap.dir;
-                rex3.save_framebuffers_named(dir, "rex3_head1").map_err(|e| e.to_string())?;
-            }
-        }
-        if let Some(xz) = &self._phys.xz {
-            snap.write_state("xz", &xz.save_state(), sv).map_err(|e| e.to_string())?;
-        }
-        if let Some(mgras) = &self._phys.mgras {
-            snap.write_state("mgras", &mgras.save_state(), sv).map_err(|e| e.to_string())?;
-        }
-
-        // Bulk memory: v3+ goes to the content-addressable chunk store
-        // shared across all snapshots in `saves/.cas/`. v2 (legacy) writes
-        // raw bank{N}.bin files. Chunk hashes go in chunks.bin so load can
-        // walk the right chunks back out.
-        if sv >= 3 {
-            let store = ChunkStore::new("saves");
-            let mut chunks = ChunksManifest::default();
-            for i in 0..4 {
-                let words = self._phys.snapshot_bank_inmem(i);
-                chunks.bank_chunks[i] = put_words_as_chunks(&store, &words)
-                    .map_err(|e| format!("CAS bank{} put: {}", i, e))?;
-            }
-            if let Some(rex3) = &self._phys.rex3 {
-                let (rgb, aux) = rex3.snapshot_framebuffers_inmem();
-                let rgb_chunks = put_words_as_chunks(&store, &rgb)
-                    .map_err(|e| format!("CAS rex3 rgb put: {}", e))?;
-                let aux_chunks = put_words_as_chunks(&store, &aux)
-                    .map_err(|e| format!("CAS rex3 aux put: {}", e))?;
-                chunks.framebuffer_chunks = Some((rgb_chunks, aux_chunks));
-            }
-            snap.write_chunks_manifest(&chunks).map_err(|e| e.to_string())?;
-        } else {
-            for i in 0..4 {
-                self._phys.save_bank(i, dir.join(format!("bank{}.bin", i))).map_err(|e| e.to_string())?;
-            }
-        }
-
-        // COW overlays per SCSI device, plus a `cow.toml` with the dirty
-        // sector set for each one. Keeps the on-disk filesystem state
-        // consistent with the captured RAM.
-        let overlays = self.hpc3.scsi().export_overlays(&snap.dir)
-            .map_err(|e| format!("COW overlay export: {}", e))?;
-        let mut cow_tbl = toml::map::Map::new();
-        for (id, dirty) in overlays {
-            let arr: Vec<toml::Value> = dirty.into_iter()
-                .map(|v| toml::Value::Integer(v as i64))
-                .collect();
-            cow_tbl.insert(format!("scsi{}", id), toml::Value::Array(arr));
-        }
-        snap.write_toml("cow.toml", &toml::Value::Table(cow_tbl))
-            .map_err(|e| e.to_string())?;
-
-        self.restart_peripherals();
-        // Resume execution so the session feels like it never paused.
-        // Without this the user sees JIT shutdown stats and a dead prompt
-        // after `save` — the CPU would otherwise stay stopped.
-        self.cpu.start();
-        println!("Snapshot saved to saves/{}", name);
-        Ok(())
-    }
-
-    /// Restore full machine snapshot from `saves/<name>/`. CPU is auto-started
-    /// at the end so the guest resumes from the snapshotted PC.
-    /// For determinism validation use `load_snapshot_paused` instead.
-    pub fn load_snapshot(&mut self, name: &str) -> Result<(), String> {
-        self.load_snapshot_inner(name)?;
-        self.cpu.start();
-        println!("Snapshot loaded from saves/{}", name);
-        Ok(())
-    }
-
-    /// Same body as `load_snapshot` but leaves CPU and peripheral threads
-    /// stopped on return. Used by the Phase 3.3 determinism validator which
-    /// must prevent any thread from running between load and digest, since
-    /// thread scheduling jitter would mask CPU determinism issues.
+    /// Load `saves/<name>/` and leave every thread stopped, for the determinism validator.
     pub fn load_snapshot_paused(&mut self, name: &str) -> Result<(), String> {
-        self.load_snapshot_inner(name)?;
-        // load_snapshot_inner restarted peripherals; stop them again.
+        let kept = crate::snapshot::read(self, std::path::Path::new("saves"), name)?;
+        crate::snapshot::restore(self, &kept, false)?;
         self.hpc3.stop();
         self.mc.stop();
-        if let Some(rex3) = &self._phys.rex3 { rex3.stop(); }
-        if let Some(rex3) = &self._phys.rex3_head1 { rex3.stop(); }
+        if let Some(rex3) = &self.board.rex3 { rex3.stop(); }
+        if let Some(rex3) = &self.board.rex3_head1 { rex3.stop(); }
+        if let Some(gr2) = &self.board.gr2 { gr2.stop(); }
         Ok(())
     }
 
-    /// Restore full machine snapshot from `saves/<name>/`.
-    ///
-    /// JIT-cache invariant: `self.stop()` exits the CPU thread, which drops
-    /// the `CodeCache` owned by `run_jit_dispatch`. Subsequent `cpu.start()`
-    /// (in the public `load_snapshot` wrapper) builds a fresh cache. So no
-    /// explicit invalidation is needed here as long as that ownership
-    /// pattern holds. The persistent JIT profile uses content_hash to skip
-    /// stale entries (see `profile_stale` in dispatch.rs).
-    fn load_snapshot_inner(&mut self, name: &str) -> Result<(), String> {
+    /// Call `f` with each device kept as one table, by file name, in the order they load.
+    fn each_saved_device(&self, f: &mut dyn FnMut(&str, &dyn Saveable) -> Result<(), String>) -> Result<(), String> {
+        let (ioc, hpc3) = (self.hpc3.ioc(), &self.hpc3);
+        f("cpu", &*self.cpu)?;
+        f("mc", &self.mc)?;
+        f("ioc", ioc)?;
+        f("scc", ioc.scc())?;
+        f("pit", ioc.pit())?;
+        f("ps2", &*ioc.ps2())?;
+        f("rtc", &**hpc3.rtc())?;
+        f("eeprom", &**hpc3.eeprom())?;
+        f("scsi", &**hpc3.scsi())?;
+        if let Some(scsi1) = hpc3.scsi1() {
+            f("scsi1", &**scsi1)?;
+        }
+        f("seeq", &**hpc3.seeq())?;
+        f("hpc3", hpc3)?;
+        if let (Some(td), Some(at)) = (&self.board.testdev, self.gio_at("test_device")) {
+            f(&at.to_string(), &**td)?;
+        }
+        if let (Some(v), Some(at)) = (&self.board.virtio, self.gio_at("virtio_serial")) {
+            f(&at.to_string(), v.core())?;
+        }
+        Ok(())
+    }
+
+    /// A Newport head's registers and planes, whichever raster holds them.
+    fn capture_rex3(rex3: &Rex3) -> Result<(toml::Value, (Vec<u32>, Vec<u32>)), String> {
+        #[cfg(feature = "wgpu")]
+        if let Some(resident) = Self::capture_resident_checkpoint(Some(rex3))? {
+            rex3.resident_status().map_err(|e| e.to_string())?;
+            return Ok(resident);
+        }
+        Ok((rex3.save_state(), rex3.snapshot_framebuffers_inmem()))
+    }
+
+    fn capture_image(&self) -> Result<crate::snapshot::Image<'static>, String> {
+        use crate::snapshot::{Board, BoardList};
+        let mut image = crate::snapshot::Image::default();
+        self.each_saved_device(&mut |name, dev| Ok(image.states.push((name.into(), dev.save_state()))))?;
+        if let Some(rex3) = &self.board.rex3 {
+            let (state, planes) = Self::capture_rex3(rex3)?;
+            image.states.push(("rex3".into(), state));
+            image.framebuffer = Some(planes);
+        }
+        if let Some(rex3) = &self.board.rex3_head1 {
+            let (state, (rgb, aux)) = Self::capture_rex3(rex3)?;
+            image.states.push(("rex3_head1".into(), state));
+            let be = |words: Vec<u32>| words.iter().flat_map(|w| w.to_be_bytes()).collect();
+            image.files = vec![("rex3_head1_rgb.bin".into(), be(rgb)), ("rex3_head1_aux.bin".into(), be(aux))];
+        }
+        let mgras = [(&self.board.mgras, "mgras"), (&self.board.mgras_head1, MGRAS_HEAD1_STATE)]
+            .into_iter().filter_map(|(m, state)| Some(m.as_ref()?.snapshot_parts().map(|p| Board::new(state, BoardList::Impact, p))));
+        let gr2 = self.board.gr2.as_ref().map(|g| g.snapshot_parts().map(|p| Board::new("gr2", BoardList::Gr2, p)));
+        image.boards = mgras.chain(gr2).collect::<Result<_, _>>()?;
+        image.memory = (0..4).map(|i| (i, self.board.phys.snapshot_bank_inmem(i).into())).collect();
+        Ok(image)
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        // Runs before any field is dropped. Taking the lock waits for an
+        // in-flight monitor/event/CI command to finish, so none of them can see
+        // a half-destroyed Machine. No controller command drops the Machine, so
+        // this never waits on a lock its own thread holds.
+        if let Some(slot) = self.controller_slot.take() {
+            slot.lock().0 = MachineRef::null();
+        }
+        // The guest clock points into this Machine's CPU core.
+        #[cfg(feature = "perfetto")]
+        crate::perfetto::set_guest_cycles(None);
+        // The CPU, its compile pool and the device threads first: they reach
+        // the core, the bus and the devices, which are freed once this returns.
         self.stop();
+        #[cfg(feature = "jitv2")]
+        crate::cpu::jitv2::Jitv2::stop_for_drop(&self.cpu.jitv2(), || self.cpu.clone().as_device().stop());
+        crate::workstation::flush_on_drop(self);
+        // Release the monitor port and this Machine's device handles, so the next
+        // Machine in the same process (iris-gui Stop -> Start) gets the monitor.
+        self.monitor.shutdown();
+        // VINO's DMA thread runs from construction. It holds the bus.
+        self.board.vino.stop();
+        self.hpc3.release();
+        // The bus holds the devices and they hold the bus (DMA): let go, or
+        // none of it is freed.
+        self.board.phys.release_devices();
+    }
+}
 
-        // Any prior in-memory rollback checkpoint is now stale (it described
-        // a different snapshot). ci_restore will recapture if reached via
-        // that path; the monitor `load` command leaves it cleared.
-        self.last_restore_checkpoint = None;
+/// The Indy and Indigo2 family as the front ends see it: each method is the
+/// inherent one of the same name.
+impl Workstation for Machine {
+    fn start(&mut self) { Machine::start(self) }
+    fn stop(&mut self) { Machine::stop(self) }
+    fn reset(&mut self) { Machine::reset(self) }
+    fn restart_peripherals(&mut self) { Machine::restart_peripherals(self) }
+    fn cpu_start(&self) { Machine::cpu_start(self) }
+    fn cpu_is_running(&self) -> bool { Machine::cpu_is_running(self) }
+    fn machine_slot(&mut self) -> MachineSlot { Machine::machine_slot(self) }
+    fn register_system_controller(&mut self) { Machine::register_system_controller(self) }
+    fn monitor(&self) -> &Arc<Monitor> { &self.monitor }
+    fn lifecycle(&self) -> GuestState { self.lifecycle }
+    fn set_lifecycle(&mut self, state: GuestState) { self.lifecycle = state; }
+    fn fatal_fault(&self) -> Option<MachineFatal> { self.fatal_fault.clone() }
+    fn latch_fatal_fault(&mut self, fault: MachineFatal) -> bool {
+        if self.fatal_fault.is_some() {
+            false
+        } else {
+            self.fatal_fault = Some(fault);
+            true
+        }
+    }
 
-        // Reset to clean state before loading
+    fn display(&self, n: usize) -> Option<Arc<dyn crate::gfx_display::GfxDisplay>> { Machine::display(self, n) }
+    fn get_ps2(&self) -> Arc<crate::dev::ps2::Ps2Controller> { Machine::get_ps2(self) }
+    fn register_monitor_device(&self, device: Arc<dyn crate::traits::Device>) { self.monitor.register_device(device); }
+    fn get_timer_manager(&self) -> Arc<TimerManager> { Machine::get_timer_manager(self) }
+    fn get_cpu_debug(&self) -> Arc<dyn CpuDebug> { Machine::get_cpu_debug(self) }
+    fn fasttick_count(&self) -> Arc<AtomicU64> { Machine::fasttick_count(self) }
+    fn get_ci_serial(&self) -> Option<Arc<crate::dev::serial_host::CiSerialBackend>> { Machine::get_ci_serial(self) }
+    fn inject_serial_console(&self, bytes: &[u8]) { Machine::inject_serial_console(self, bytes) }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
+
+    fn load_elf(&self, path: &str) -> Result<String, String> { Machine::load_elf(self, path) }
+    fn snapshot_refusal(&self) -> Option<String> {
+        self.board.virtio_9p.as_ref().map(|_| "a virtio-9p share keeps the guest's open files, which a snapshot does not hold".into())
+    }
+    fn snapshot_layout(&self) -> crate::snapshot::Layout {
+        use crate::snapshot::BoardList;
+        let mut states = Vec::new();
+        let _ = self.each_saved_device(&mut |name, _| Ok(states.push(name.to_string())));
+        states.extend(self.board.rex3.iter().map(|_| "rex3".to_string()));
+        states.extend(self.board.rex3_head1.iter().map(|_| "rex3_head1".to_string()));
+        let head1 = |f: &str| (f.to_string(), 0);
+        let impact = [(&self.board.mgras, "mgras"), (&self.board.mgras_head1, MGRAS_HEAD1_STATE)]
+            .map(|(m, state)| m.is_some().then(|| (state.to_string(), BoardList::Impact)));
+        let boards = impact.into_iter().chain([self.board.gr2.is_some().then_some(("gr2".to_string(), BoardList::Gr2))]);
+        crate::snapshot::Layout {
+            disks: self.disks.clone(),
+            slots: self.gio_slots.clone(),
+            nvram: Some(self.nvram_path.clone()),
+            cpu: (self.cpu.model_name().into(), self.cpu.cache_kind().into()),
+            states,
+            files: if self.board.rex3_head1.is_some() { vec![head1("rex3_head1_rgb.bin"), head1("rex3_head1_aux.bin")] } else { Vec::new() },
+            memory: self.board.phys.banks().iter().map(|b| b.size() / 4).collect(),
+            framebuffer: self.board.rex3.is_some(),
+            boards: boards.flatten().collect(),
+            ..Default::default()
+        }
+    }
+    fn capture(&self) -> Result<crate::snapshot::Image<'_>, String> { self.capture_image() }
+    fn apply_image(&mut self, image: &crate::snapshot::Image) -> Result<(), String> {
         self.power_on_devices();
+        self.each_saved_device(&mut |name, dev| dev.load_state(image.state(name)?).map_err(|e| format!("{name}: {e}")))?;
+        if let Some(rex3) = &self.board.rex3 {
+            rex3.load_state(image.state("rex3")?)?;
+        }
+        if let Some(rex3) = &self.board.rex3_head1 {
+            rex3.load_state(image.state("rex3_head1")?)?;
+            let planes = |f| image.file(f).map(|b| b.chunks_exact(4).map(|w| u32::from_be_bytes(w.try_into().unwrap())).collect::<Vec<u32>>());
+            rex3.try_restore_framebuffers_inmem(&planes("rex3_head1_rgb.bin")?, &planes("rex3_head1_aux.bin")?)
+                .map_err(|e| format!("restore REX3 head 1 framebuffers: {e}"))?;
+        }
+        for (bank, words) in &image.memory {
+            self.board.phys.restore_bank_inmem(*bank, words);
+        }
+        if let (Some(rex3), Some((rgb, aux))) = (&self.board.rex3, &image.framebuffer) {
+            rex3.try_restore_framebuffers_inmem(rgb, aux).map_err(|e| format!("restore REX3 framebuffers: {e}"))?;
+        }
+        if let Some(mgras) = &self.board.mgras {
+            let b = image.board("mgras").ok_or("image has no state for the configured IMPACT board")?;
+            mgras.restore_snapshot_parts(&b.metadata, &b.parts)?;
+        }
+        if let Some(mgras) = &self.board.mgras_head1 {
+            let b = image.board(MGRAS_HEAD1_STATE).ok_or("image has no state for the IMPACT board in gio0")?;
+            mgras.restore_snapshot_parts(&b.metadata, &b.parts)?;
+        }
+        if let Some(gr2) = &self.board.gr2 {
+            let b = image.board("gr2").ok_or("image has no state for the configured GR2 board")?;
+            gr2.restore_snapshot_parts(&b.metadata, &b.parts)?;
+        }
+        Ok(())
+    }
+    fn with_disk_buses(&self, f: &mut dyn FnMut(&[crate::snapshot::DiskBus]) -> Result<(), String>) -> Result<(), String> {
+        f(&crate::snapshot::disk_buses((0..).map(Hpc3::scsi_at), self.scsi_buses(), None))
+    }
+    fn snapshots(&mut self) -> Option<&mut crate::snapshot::Restored> { Some(&mut self.restored) }
 
-        let dir = std::path::PathBuf::from("saves").join(name);
-        let snap = Snapshot::new(&dir);
+    fn save_nvram(&self, path: Option<&str>) -> Result<String, String> {
+        let rtc = self.hpc3.rtc();
+        let path = path.unwrap_or_else(|| rtc.nvram_path()).to_string();
+        rtc.save_nvram(&path).map(|_| path).map_err(|e| e.to_string())
+    }
+    fn scratch_path(&self) -> Option<&std::path::Path> { Machine::scratch_path(self) }
+    fn disc_changer(&self) -> Option<Arc<dyn crate::workstation::DiscChanger>> {
+        let ctls = std::iter::once(self.hpc3.scsi()).chain(self.hpc3.scsi1());
+        Some(Arc::new(crate::workstation::DiscChangers(ctls.map(|c| c.clone() as _).collect())))
+    }
+    fn remount_cdrom_guest(&self, scsi_id: u8) { Machine::remount_cdrom_guest(self, scsi_id) }
+    fn pending_chd_sync_count(&self) -> usize { Machine::pending_chd_sync_count(self) }
+    fn disk_activity(&self) -> Vec<Vec<crate::scsi::DiskCounts>> {
+        self.scsi_buses().iter().map(|b| b.activity()).collect()
+    }
+    fn read_disk(&self, bus: usize, id: u8, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.scsi_buses().get(bus).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no such disk bus"))?
+            .read_media(id, offset, buf)
+    }
+    fn disk_size(&self, bus: usize, id: u8) -> Option<u64> {
+        self.scsi_buses().get(bus).and_then(|b| b.media_size(id))
+    }
+    fn flush_disks(&self) -> std::io::Result<()> {
+        self.scsi_buses().iter().try_for_each(|b| b.flush())
+    }
+    fn sync_chd_disks(
+        &self,
+        only: Option<usize>,
+        progress: &mut dyn FnMut(usize, usize, f32),
+        cancel: &dyn Fn() -> bool,
+    ) -> std::io::Result<usize> {
+        Machine::sync_chd_disks(self, only, progress, cancel)
+    }
+    fn net_frames(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
+        self.hpc3.seeq().frames()
+    }
+    fn nat_control(&self) -> Option<Arc<crate::net::NatControl>> {
+        Some(self.hpc3.seeq().nat_control())
+    }
+    fn nat_expected(&self) -> Option<(std::net::Ipv4Addr, std::net::Ipv4Addr, std::net::Ipv4Addr)> {
+        Some(self.hpc3.seeq().gateway_addrs())
+    }
+}
 
-        // Validate the manifest before reading anything else. Legacy snapshots
-        // (no snapshot.toml) are accepted with a warning. Cross-arch loads are
-        // refused — FPU bit-layout differs between aarch64 and x86_64 and we
-        // don't have migration plumbing yet.
-        let schema_version = match snap.read_manifest()? {
-            Some(m) => {
-                if m.host_arch != std::env::consts::ARCH {
-                    return Err(format!(
-                        "snapshot host_arch '{}' does not match current host '{}'; cross-arch load is not supported",
-                        m.host_arch, std::env::consts::ARCH
-                    ));
-                }
-                if m.schema_version > SCHEMA_VERSION {
-                    return Err(format!(
-                        "snapshot schema_version {} is newer than this iris build supports ({})",
-                        m.schema_version, SCHEMA_VERSION
-                    ));
-                }
-                if let Some(rev) = &m.iris_git_rev {
-                    if let Some(my_rev) = option_env!("IRIS_GIT_REV") {
-                        if rev != my_rev {
-                            eprintln!("load_snapshot: snapshot was captured at iris {} but current build is {}", rev, my_rev);
-                        }
-                    }
-                }
+#[cfg(test)]
+mod emulator_name_tests {
+    use super::*;
 
-                // Provenance validation: build features + disk presence/size = hard
-                // error; disk path and nvram = warn. IRIS_SNAPSHOT_SKIP_CHECK=1
-                // downgrades the hard errors to warnings.
-                let skip_check = std::env::var("IRIS_SNAPSHOT_SKIP_CHECK")
-                    .map(|v| v != "0" && !v.is_empty()).unwrap_or(false);
-                let mut fatal: Vec<String> = Vec::new();
-
-                if m.features.is_empty() && m.disks.is_empty() {
-                    eprintln!("load_snapshot: snapshot {} predates provenance recording — skipping disk/feature checks", name);
-                } else {
-                    // Build features must match exactly.
-                    let cur_features = enabled_features();
-                    if !m.features.is_empty() && m.features != cur_features {
-                        fatal.push(format!(
-                            "build features differ: snapshot [{}] vs current [{}]",
-                            m.features.join(","), cur_features.join(",")
-                        ));
-                    }
-                    // Every recorded disk must still be configured at the same SCSI
-                    // id with the same size. The host *path* is only where the file
-                    // happens to live (it moves when disks are relocated, e.g. into a
-                    // dist/ dir), so a path-only difference is a warning, not fatal —
-                    // a disk's identity for restore is its id + size, not its path.
-                    for d in &m.disks {
-                        match self.disks.iter().find(|c| c.id == d.id) {
-                            None => fatal.push(format!(
-                                "snapshot disk SCSI {} ('{}') is not configured in this run", d.id, d.path)),
-                            Some(cur) if cur.size_bytes != d.size_bytes => fatal.push(format!(
-                                "SCSI {} ('{}') size differs: snapshot {} bytes vs current {} bytes",
-                                d.id, d.path, d.size_bytes, cur.size_bytes)),
-                            Some(cur) if cur.path != d.path => eprintln!(
-                                "load_snapshot: SCSI {} path differs: snapshot '{}' vs current '{}' (same size — continuing)",
-                                d.id, d.path, cur.path),
-                            Some(_) => {}
-                        }
-                    }
-                    // nvram mismatch is non-fatal (eeprom state is in the snapshot).
-                    if let Some(nv) = &m.nvram {
-                        if nv != &self.nvram_path {
-                            eprintln!("load_snapshot: nvram differs: snapshot '{}' vs current '{}' (continuing)", nv, self.nvram_path);
-                        }
-                    }
-                }
-
-                if !fatal.is_empty() {
-                    let msg = format!("snapshot provenance mismatch:\n  - {}", fatal.join("\n  - "));
-                    if skip_check {
-                        eprintln!("load_snapshot: {} [IRIS_SNAPSHOT_SKIP_CHECK set — continuing anyway]", msg);
-                    } else {
-                        return Err(format!("{}\n(set IRIS_SNAPSHOT_SKIP_CHECK=1 to override)", msg));
-                    }
-                }
-
-                m.schema_version
-            }
-            None => {
-                eprintln!("load_snapshot: no snapshot.toml in {} — treating as legacy v0 (no manifest)", dir.display());
-                0
+    /// No profile's expansion may name another machine: an Indigo2 is never
+    /// an "Indy", an Indy never "IP22", and the O2 is only ever "IP32".
+    #[test]
+    fn thirds_name_only_the_configured_machine() {
+        let foreign = |p: Option<MachineProfile>| -> &'static [&'static str] {
+            match p {
+                Some(MachineProfile::IndyIp24) => &["Indigo2", "IP22", "IP28", "IP32", "O2"],
+                Some(MachineProfile::Indigo2Ip22) => &["Indy", "IP24", "IP28", "IP32", "O2"],
+                Some(MachineProfile::Indigo2Ip28) => &["Indy", "IP24", "IP22", "IP32", "O2"],
+                Some(MachineProfile::O2Ip32) => &["Indy", "Indigo2", "IP24", "IP22", "IP28", "IP30", "O2"],
+                Some(MachineProfile::OctaneIp30) => &["Indy", "Indigo2", "IP24", "IP22", "IP28", "IP32", "O2"],
+                Some(MachineProfile::Origin200Ip29 | MachineProfile::Origin2000Ip27 | MachineProfile::Onyx2Ip27 | MachineProfile::FuelIp34) => &["Indy", "Indigo2", "IP24", "IP22", "IP28", "IP30", "IP32", "O2"],
+                Some(MachineProfile::TezroIp53) => &["Indy", "Indigo2", "IP24", "IP22", "IP28", "IP30", "IP32", "IP34", "O2"],
+                Some(MachineProfile::Origin3200Ip35 | MachineProfile::Onyx3000Ip35) => &["Indy", "Indigo2", "IP24", "IP22", "IP28", "IP30", "IP32", "O2"],
+                None => &["Indy", "Indigo2", "IP24", "IP22", "IP28", "IP30", "IP32", "O2"],
             }
         };
-
-        // Device state — read_state picks <base>.bin (v2+) or <base>.toml
-        // (legacy). v2 also falls back to .toml if .bin is absent.
-        let cpu = snap.read_state("cpu", schema_version).map_err(|e| e.to_string())?;
-        self.cpu.load_state(&cpu)?;
-
-        let mc = snap.read_state("mc", schema_version).map_err(|e| e.to_string())?;
-        self.mc.load_state(&mc)?;
-
-        let ioc = snap.read_state("ioc", schema_version).map_err(|e| e.to_string())?;
-        self.hpc3.ioc().load_state(&ioc)?;
-
-        let scc = snap.read_state("scc", schema_version).map_err(|e| e.to_string())?;
-        self.hpc3.ioc().scc().load_state(&scc)?;
-
-        let pit = snap.read_state("pit", schema_version).map_err(|e| e.to_string())?;
-        self.hpc3.ioc().pit().load_state(&pit)?;
-
-        let ps2 = snap.read_state("ps2", schema_version).map_err(|e| e.to_string())?;
-        self.hpc3.ioc().ps2().load_state(&ps2)?;
-
-        let rtc = snap.read_state("rtc", schema_version).map_err(|e| e.to_string())?;
-        self.hpc3.rtc().load_state(&rtc)?;
-
-        let eeprom = snap.read_state("eeprom", schema_version).map_err(|e| e.to_string())?;
-        self.hpc3.eeprom().lock().load_state_mut(&eeprom)?;
-
-        let scsi = snap.read_state("scsi", schema_version).map_err(|e| e.to_string())?;
-        self.hpc3.scsi().load_state(&scsi)?;
-
-        let seeq = snap.read_state("seeq", schema_version).map_err(|e| e.to_string())?;
-        self.hpc3.seeq().load_state(&seeq)?;
-
-        let hpc3 = snap.read_state("hpc3", schema_version).map_err(|e| e.to_string())?;
-        self.hpc3.load_state(&hpc3)?;
-
-        if let Some(rex3) = &self._phys.rex3 {
-            let rex3_v = snap.read_state("rex3", schema_version).map_err(|e| e.to_string())?;
-            rex3.load_state(&rex3_v)?;
-            if schema_version < 3 {
-                rex3.load_framebuffers(&snap.dir).map_err(|e| e.to_string())?;
+        for p in std::iter::once(None).chain(MachineProfile::EVERY.into_iter().map(Some)) {
+            let thirds = emulator_name_thirds(p);
+            assert!(!thirds.is_empty());
+            for w in thirds {
+                assert!(w.starts_with('I'), "{p:?}: {w} breaks the acronym");
+                assert!(!foreign(p).contains(w), "{p:?}: {w} names another machine");
             }
         }
-        if let Some(rex3) = &self._phys.rex3_head1 {
-            if let Ok(rex3_v) = snap.read_state("rex3_head1", schema_version) {
-                rex3.load_state(&rex3_v)?;
-                if schema_version < 3 {
-                    rex3.load_framebuffers_named(&snap.dir, "rex3_head1").map_err(|e| e.to_string())?;
-                }
-            }
-        }
-        if let Some(xz) = &self._phys.xz {
-            if let Ok(xz_v) = snap.read_state("xz", schema_version) {
-                xz.load_state(&xz_v)?;
-            }
-        }
-        if let Some(mgras) = &self._phys.mgras {
-            if let Ok(mgras_v) = snap.read_state("mgras", schema_version) {
-                mgras.load_state(&mgras_v)?;
-            }
-        }
+    }
 
-        // Bulk memory: v3+ comes from the content-addressable chunk store
-        // shared across snapshots; v2 reads raw bank{N}.bin files.
-        if schema_version >= 3 {
-            let store = ChunkStore::new("saves");
-            let chunks = snap.read_chunks_manifest()
-                .map_err(|e| format!("read chunks.bin: {}", e))?;
-            for (i, hashes) in chunks.bank_chunks.iter().enumerate() {
-                if hashes.is_empty() { continue; }
-                let words = get_chunks_as_words(&store, hashes)
-                    .map_err(|e| format!("CAS bank{} get: {}", i, e))?;
-                self._phys.restore_bank_inmem(i, &words);
-            }
-            if let (Some(rex3), Some((rgb_h, aux_h))) = (&self._phys.rex3, &chunks.framebuffer_chunks) {
-                let rgb = get_chunks_as_words(&store, rgb_h)
-                    .map_err(|e| format!("CAS rex3 rgb get: {}", e))?;
-                let aux = get_chunks_as_words(&store, aux_h)
-                    .map_err(|e| format!("CAS rex3 aux get: {}", e))?;
-                rex3.restore_framebuffers_inmem(&rgb, &aux);
-            }
-        } else {
-            for i in 0..4 {
-                self._phys.load_bank(i, dir.join(format!("bank{}.bin", i))).map_err(|e| e.to_string())?;
-            }
+    #[test]
+    fn profile_round_trips_through_the_global() {
+        for p in MachineProfile::EVERY {
+            set_emulator_profile(p);
+            assert_eq!(emulator_profile(), Some(p));
         }
-
-        // COW overlays — best-effort for backward compatibility with
-        // snapshots saved before overlay capture was added.
-        if let Ok(cow_toml) = snap.read_toml("cow.toml") {
-            let mut sets: Vec<(usize, Vec<u64>)> = Vec::new();
-            if let Some(tbl) = cow_toml.as_table() {
-                for (k, v) in tbl {
-                    let Some(id_str) = k.strip_prefix("scsi") else { continue };
-                    let Ok(id) = id_str.parse::<usize>() else { continue };
-                    let Some(arr) = v.as_array() else { continue };
-                    let dirty: Vec<u64> = arr.iter()
-                        .filter_map(|x| x.as_integer().map(|i| i as u64))
-                        .collect();
-                    sets.push((id, dirty));
-                }
-            }
-            self.hpc3.scsi().import_overlays(&snap.dir, &sets)
-                .map_err(|e| format!("COW overlay import: {}", e))?;
-        } else {
-            eprintln!("load_snapshot: no cow.toml in snapshot — overlays left unchanged");
-        }
-
-        self.restart_peripherals();
-        Ok(())
+        let name = emulator_name();
+        assert!(name.starts_with('I') && name.contains(" Rust "), "{name}");
     }
 }
 
-// ---- SystemController — registers reset/save/load with the monitor ----
+/// A dropped machine gives back its decode table: a process may have only 64,
+/// and a test binary builds many machines.
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+    use crate::config::{GraphicsBoard, MachineProfile};
+    use crate::display_stop_tests::{big_stack, config, scratch};
 
-/// A thin monitor device that wraps the machine behind a Mutex so the monitor
-/// thread can issue system-level commands (reset, save, load).
-pub struct SystemController {
-    machine: Arc<Mutex<*mut Machine>>,
-}
-
-// SAFETY: Machine is only accessed from the monitor thread (one connection at
-// a time, serialized) and all CPU/peripheral threads are stopped before any
-// state mutation in reset/save/load.
-unsafe impl Send for SystemController {}
-unsafe impl Sync for SystemController {}
-
-impl SystemController {
-    fn with_machine<F: FnOnce(&mut Machine) -> Result<(), String>>(&self, f: F) -> Result<(), String> {
-        let mut guard = self.machine.lock();
-        let machine = unsafe { &mut **guard };
-        f(machine)
+    #[test]
+    fn a_dropped_machine_frees_its_bus_and_decode_table() {
+        let dir = scratch("ip22-drop");
+        for (profile, board) in [
+            (MachineProfile::IndyIp24, GraphicsBoard::Newport),
+            (MachineProfile::Indigo2Ip22, GraphicsBoard::Xz),
+            (MachineProfile::Indigo2Ip28, GraphicsBoard::SolidImpact),
+        ] {
+            let cfg = config(&dir, profile, Some(board));
+            let machine = big_stack(move || Machine::new(cfg));
+            let bus = Arc::downgrade(&machine.board.phys);
+            let cpu = Arc::downgrade(&machine.cpu);
+            drop(machine);
+            assert_eq!(bus.strong_count(), 0, "{profile:?} with {board:?}: the bus outlives its machine");
+            assert_eq!(cpu.strong_count(), 0, "{profile:?} with {board:?}: the CPU outlives its machine");
+        }
     }
 }
 
-impl Device for SystemController {
-    fn step(&self, _cycles: u64) {}
-    fn stop(&self) {}
-    fn start(&self) {}
-    fn is_running(&self) -> bool { false }
-    fn get_clock(&self) -> u64 { 0 }
+#[cfg(test)]
+mod controller_lifetime_tests {
+    use super::*;
+    use crate::test_temp::{nvram_in, TempPath};
 
-    fn register_commands(&self) -> Vec<(String, String)> {
-        vec![
-            ("machine-stop".to_string(),  "Stop CPU and all peripherals".to_string()),
-            ("machine-start".to_string(), "Start CPU and all peripherals".to_string()),
-            ("reset".to_string(),         "Reset all hardware to power-on state".to_string()),
-            ("save".to_string(),          "save <name> — Save snapshot to saves/<name>/".to_string()),
-            ("load".to_string(),          "load <name> — Load snapshot from saves/<name>/".to_string()),
-            #[cfg(all(feature = "jitv2", feature = "developer"))]
-            ("jitcheck".to_string(), "jitcheck <n> [skip] — capture live state, run n instructions interpreter-only vs real JIT dispatch, reconverge past the first `skip` divergences and stop at the next one [DEV]".to_string()),
-        ]
+    /// `nv` holds the machine's NVRAM files, so a stop writes them there and
+    /// not into the working directory.
+    fn build_machine(nv: &TempPath) -> Box<Machine> {
+        let nv = nv.to_path_buf();
+        // Machine::new needs more stack than a test thread has (see main.rs).
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let mut cfg = crate::bench_runner::bench_config([16, 0, 0, 0], &parts::R4400_150);
+                nvram_in(&mut cfg, &nv);
+                Box::new(Machine::new(cfg))
+            })
+            .unwrap()
+            .join()
+            .unwrap()
     }
 
-    fn execute_command(&self, cmd: &str, args: &[&str], mut writer: Box<dyn std::io::Write + Send>) -> Result<(), String> {
-        match cmd {
-            "machine-stop" => {
-                let _ = writeln!(writer, "Stopping machine...");
-                self.with_machine(|m| { m.stop(); Ok(()) })
-            }
-            "machine-start" => {
-                let _ = writeln!(writer, "Starting machine...");
-                self.with_machine(|m| {
-                    m.restart_peripherals();
-                    m.cpu.start();
-                    Ok(())
+    /// A reset, or a restore of a live checkpoint, replaces the machine that
+    /// asked for the hard resets still queued: the event thread drops them.
+    #[test]
+    fn a_reset_or_restore_makes_a_queued_reset_stale() {
+        let nv = TempPath::dir("indy-stale-events");
+        let mut machine = build_machine(&nv);
+        let queue = machine.event_rx.take().unwrap();
+        queue.listen();
+        let send = |m: &Machine| {
+            m.event_tx.try_send(crate::traits::MachineEvent::HardReset).unwrap();
+            queue.recv().unwrap().0
+        };
+        let sent = send(&machine);
+        assert!(queue.is_current(sent));
+        assert_eq!(machine.cpu.park_slot().holds(), crate::cpu::smp::HOLD_RESET, "the CPU stops at the request");
+        machine.reset();
+        assert!(!queue.is_current(sent), "a reset");
+        assert_eq!(machine.cpu.park_slot().holds(), 0, "and lets the CPU go");
+        let sent = send(&machine);
+        let live = machine.capture_live_checkpoint();
+        machine.restore_live_checkpoint(&live).unwrap();
+        assert!(!queue.is_current(sent), "a restore");
+        machine.stop();
+    }
+
+    /// The Indy's console log adds to an existing file, and starts it over
+    /// when `serial_log_overwrite` is set.
+    #[test]
+    fn the_console_log_appends_unless_told_to_overwrite() {
+        let nv = TempPath::dir("indy-serial-log");
+        for (overwrite, want) in [(false, &b"stale"[..]), (true, &b""[..])] {
+            let log = nv.join("console.log");
+            std::fs::write(&log, "stale").unwrap();
+            let (dir, log) = (nv.to_path_buf(), log.to_string_lossy().into_owned());
+            let _machine = std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || {
+                    let mut cfg = crate::bench_runner::bench_config([16, 0, 0, 0], &parts::R4400_150);
+                    nvram_in(&mut cfg, &dir);
+                    cfg.serial_log = Some(log);
+                    crate::dev::serial_host::tests::free_ports(&mut cfg);
+                    cfg.serial_log_overwrite = overwrite;
+                    Box::new(Machine::new(cfg))
                 })
+                .unwrap()
+                .join()
+                .unwrap();
+            assert_eq!(std::fs::read(nv.join("console.log")).unwrap(), want, "serial_log_overwrite = {overwrite}");
+        }
+    }
+
+    /// #102: `machine-start`'s acknowledgement names the transition it
+    /// performed, from a never-started machine through `Starting` to
+    /// `Running`. A second start is a no-op, and a start after `machine-stop`
+    /// takes the same route from `Halted`. The process-level test in
+    /// `tests/monitor_ready.rs` covers the monitor command and readiness.
+    #[test]
+    fn start_guest_acknowledges_the_lifecycle_transition() {
+        let nv = TempPath::dir("machine-nv");
+        let mut machine = build_machine(&nv);
+        assert_eq!(machine.status().state, GuestState::Idle);
+        assert!(!machine.status().monitor_ready(), "no monitor before Machine::start");
+
+        let ack = machine.start_guest().expect("start from idle");
+        assert_eq!(ack.text(), "idle -> starting -> running");
+        assert_eq!(machine.status().state, GuestState::Running);
+        assert!(machine.status().cpu_running);
+
+        // Duplicate start: no second start and no error.
+        let ack = machine.start_guest().expect("duplicate start");
+        assert!(!ack.changed());
+        assert_eq!(ack.text(), "running (no change)");
+
+        let ack = machine.stop_guest();
+        assert_eq!(ack.text(), "running -> halted");
+        assert_eq!(machine.status().state, GuestState::Halted);
+
+        let ack = machine.start_guest().expect("start after halt");
+        assert_eq!(ack.text(), "halted -> starting -> running");
+        machine.stop();
+    }
+
+    #[test]
+    fn fatal_device_event_stops_machine_and_blocks_restart() {
+        let nv = TempPath::dir("machine-fatal-nv");
+        let mut machine = build_machine(&nv);
+        machine.start();
+        let slot = machine.machine_slot();
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::workstation::register_fatal_controller(slot.clone(), Some(rx));
+
+        let first = MachineFatal::new("test GPU", "device lost");
+        tx.send(first.clone()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let fault = crate::workstation::with_machine_slot(&slot, |machine| machine.fatal_fault()).unwrap();
+            if fault.is_some() {
+                assert_eq!(fault, Some(first.clone()));
+                break;
             }
-            "reset" => {
-                let _ = writeln!(writer, "Resetting machine...");
-                self.with_machine(|m| { m.reset(); Ok(()) })
+            assert!(std::time::Instant::now() < deadline, "fatal controller did not latch the failure");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        assert!(machine.start_guest().unwrap_err().contains("device lost"));
+        machine.start();
+        machine.cpu_start();
+        assert!(!machine.cpu_is_running());
+
+        tx.send(MachineFatal::new("second", "ignored")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let latched = crate::workstation::with_machine_slot(&slot, |machine| machine.fatal_fault()).unwrap();
+        assert_eq!(latched, Some(first));
+    }
+
+    /// A guest power-off ends the process without dropping the machine (and so
+    /// without the disks' Drop), so the power-off path has to flush the disks
+    /// itself. Drives the event the IOC sends and looks for the overlay's
+    /// sector record to be compacted: writes append to it, and only a flush
+    /// rewrites its count.
+    #[test]
+    fn guest_power_off_flushes_overlay_disks() {
+        use crate::scsi::{scsi_cmd, ScsiDataLength, ScsiRequest};
+        let nv = TempPath::dir("machine-nv");
+        let nv_dir = nv.to_path_buf();
+        let path = nv.join("disk");
+        std::fs::write(&path, vec![0u8; 8 * 512]).unwrap();
+        let sidecar = format!("{}.overlay.dirty", path.display());
+
+        let path_str = path.to_str().unwrap().to_string();
+        let mut machine = std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let mut cfg = crate::bench_runner::bench_config([16, 0, 0, 0], &parts::R4400_150);
+                nvram_in(&mut cfg, &nv_dir);
+                cfg.set_disk(1, crate::config::ScsiDeviceConfig { path: path_str, overlay: true, ..Default::default() });
+                Box::new(Machine::new(cfg))
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        for lba in [3, 4] {
+            let write = ScsiRequest {
+                cdb: vec![scsi_cmd::WRITE_10, 0, 0, 0, 0, lba, 0, 0, 1, 0],
+                data_len: ScsiDataLength::Unlimited,
+                data_in: Some(vec![0xA5; 512]),
+            };
+            machine.scsi_buses()[0].request(1, &write).unwrap().unwrap();
+        }
+        // The record's count, which a flush rewrites.
+        let counted = || {
+            std::fs::read(&sidecar)
+                .ok()
+                .and_then(|b| b.get(..8).map(|c| u64::from_le_bytes(c.try_into().unwrap())))
+        };
+        assert_eq!(counted(), Some(1), "nothing has flushed yet: the second sector is only appended");
+
+        // The handler would otherwise exit this test process.
+        std::env::set_var("IRIS_NO_EXIT_ON_POWEROFF", "1");
+        machine.register_system_controller();
+        machine.event_tx.send(crate::traits::MachineEvent::PowerOff).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while counted() != Some(2) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(counted(), Some(2), "power-off did not flush the overlay's record");
+        let held = crate::cow_disk::load_dirty_sidecar(std::path::Path::new(&sidecar)).unwrap_or_default();
+        assert!(held.contains(&3) && held.contains(&4), "power-off left no record of the written sectors");
+
+        // The machine closes its disks as it drops, before `nv` goes.
+        drop(machine);
+    }
+
+    /// iris-gui drops a Machine on Stop while the monitor keeps its
+    /// SystemController. Every command through that controller afterwards used
+    /// to dereference freed memory (SIGSEGV in `save_snapshot`).
+    #[test]
+    fn controller_outliving_its_machine_reports_not_running() {
+        let nv = TempPath::dir("machine-nv");
+        let mut machine = build_machine(&nv);
+        machine.register_system_controller();
+        let ctrl = SystemController { machine: machine.machine_slot() };
+        drop(machine);
+        for (cmd, args) in [("save", &["crashtest"][..]), ("reset", &[][..]), ("machine-stop", &[][..])] {
+            let err = ctrl.execute_command(cmd, args, Box::new(std::io::sink())).unwrap_err();
+            assert_eq!(err, "machine is not running", "{cmd}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod construction_error_tests {
+    use super::*;
+    use crate::display_stop_tests::big_stack;
+    use crate::test_temp::TempPath;
+
+    #[test]
+    fn checked_constructors_return_explicit_prom_errors() {
+        let path = TempPath::new("machine-prom-missing");
+        let expected = path.display().to_string();
+        let mut cfg = MachineConfig::default();
+        cfg.prom = expected.clone();
+        let with_testdev = cfg.clone();
+
+        let error = big_stack(move || Machine::try_new(cfg).err().expect("missing PROM"));
+        assert!(error.contains(&expected), "{error}");
+        let error = big_stack(move || {
+            Machine::try_new_with_testdev(with_testdev, None).err().expect("missing PROM")
+        });
+        assert!(error.contains(&expected), "{error}");
+    }
+
+    #[test]
+    fn checked_constructor_returns_newport_configuration_errors() {
+        let prom = TempPath::file("machine-prom", &[0, 0, 0, 0]);
+        let mut cfg = MachineConfig::default();
+        cfg.prom = prom.display().to_string();
+        cfg.graphics.newport_mode = Some(crate::config::NewportWgpuMode::Readback);
+
+        let error = big_stack(move || Machine::try_new(cfg).err().expect("invalid Newport mode"));
+        assert!(error.contains("applies only"), "{error}");
+    }
+}
+
+#[cfg(all(test, feature = "wgpu"))]
+mod production_newport_wgpu_tests {
+    use super::*;
+    use crate::config::NewportWgpuMode;
+    use crate::gfx_display::GfxDisplay;
+    use crate::test_temp::{nvram_in, TempPath};
+
+    fn production_config(nv_dir: &std::path::Path) -> MachineConfig {
+        let mut cfg = MachineConfig::default();
+        nvram_in(&mut cfg, nv_dir);
+        cfg.devices.clear();
+        cfg.no_audio = true;
+        cfg.ci = true;
+        cfg.monitor_port = Some(0);
+        cfg.graphics.raster = crate::config::RasterUnit::Wgpu;
+        cfg.graphics.gpu_backend = std::env::var("REX3_RESIDENT_BACKEND")
+            .unwrap_or_else(|_| "vulkan".into());
+        cfg
+    }
+
+    #[test]
+    #[ignore = "requires a validated Vulkan or D3D12 adapter"]
+    fn production_dual_head_wgpu_shares_device_and_restarts_idempotently() {
+        let nv = TempPath::dir("newport-production-nv");
+        let nv_dir = nv.to_path_buf();
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let mut cfg = production_config(&nv_dir);
+                cfg.set_dual_head(true);
+
+                let mut machine = Machine::try_new(cfg).expect("construct production resident machine");
+                let primary = machine.get_rex3().expect("primary Newport");
+                let secondary = machine.get_rex3_head1().expect("secondary Newport");
+                let primary_gpu = GfxDisplay::gpu(&*primary).expect("primary resident GPU");
+                let secondary_gpu = GfxDisplay::gpu(&*secondary).expect("secondary resident GPU");
+                assert!(Arc::ptr_eq(&primary_gpu, &secondary_gpu));
+                assert!(GfxDisplay::requires_same_device_wgpu_presenter(&*primary));
+                assert!(GfxDisplay::requires_same_device_wgpu_presenter(&*secondary));
+
+                machine.start();
+                machine.restart_peripherals();
+                for rex in [&primary, &secondary] {
+                    assert!(rex.processor_thread.lock().is_some());
+                    assert!(rex.refresh_thread.lock().is_some());
+                }
+                machine.stop();
+            })
+            .expect("spawn production Newport test")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+
+    #[test]
+    #[ignore = "requires a validated Vulkan or D3D12 adapter"]
+    fn production_readback_mode_raises_frontend_capture_timeout() {
+        let nv = TempPath::dir("newport-readback-nv");
+        let nv_dir = nv.to_path_buf();
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let mut cfg = production_config(&nv_dir);
+                cfg.graphics.newport_mode = Some(NewportWgpuMode::Readback);
+                let machine = Machine::try_new(cfg).expect("construct production resident machine");
+                let rex = machine.get_rex3().expect("primary Newport");
+                assert_eq!(
+                    GfxDisplay::minimum_frame_request_timeout(&*rex),
+                    std::time::Duration::from_secs(2)
+                );
+                assert!(!GfxDisplay::requires_same_device_wgpu_presenter(&*rex));
+            })
+            .expect("spawn production Newport test")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+}
+
+#[cfg(test)]
+mod stop_order_tests {
+    use super::*;
+    use crate::display_stop_tests::{big_stack, Probe};
+    use std::sync::atomic::Ordering::SeqCst;
+
+    /// The graphics board can hang in its stop, so HPC3 must already be
+    /// stopped when its renderer is torn down.
+    #[test]
+    fn stopping_the_disks_comes_before_stopping_the_graphics() {
+        // A REX3 saves its shape corpus when it stops; keep it out of $HOME.
+        let dir = crate::display_stop_tests::scratch("indy-order");
+        let nv = dir.to_path_buf();
+        let mut machine = big_stack(move || {
+            let mut cfg = crate::bench_runner::bench_config([16, 0, 0, 0], &parts::R4400_150);
+            crate::test_temp::nvram_in(&mut cfg, &nv);
+            cfg.set_graphics(Some(crate::devices::BoardConfig::default()));
+            Box::new(Machine::new(cfg))
+        });
+        let hpc3 = machine.hpc3.clone();
+        let (probe, overlap) = Probe::watching(move || hpc3.is_running());
+        *machine.board.rex3.clone().expect("a Newport").head.renderer_slot().lock() = Some(Box::new(probe.clone()));
+        machine.restart_peripherals();
+        assert!(machine.hpc3.is_running(), "HPC3 is running");
+        machine.stop();
+        assert!(probe.stopped.load(SeqCst), "the display thread released its renderer");
+        assert!(!overlap.load(SeqCst), "HPC3 was still running when the graphics stopped");
+    }
+
+    /// A CD-ROM on the Indigo2's second controller takes disc changes by its slot.
+    #[test]
+    fn second_controller_cdrom_takes_disc_changes() {
+        use crate::config::{MachineProfile, ScsiDeviceConfig};
+        use crate::workstation::Workstation;
+        let dir = crate::display_stop_tests::scratch("indigo2-disc");
+        let nv = dir.to_path_buf();
+        let machine = big_stack(move || {
+            let mut cfg = crate::bench_runner::bench_config([16, 0, 0, 0], &parts::R4400_150);
+            crate::test_temp::nvram_in(&mut cfg, &nv);
+            cfg.machine.profile = MachineProfile::Indigo2Ip22;
+            cfg.set_disk(20, ScsiDeviceConfig { cdrom: true, ..Default::default() });
+            Box::new(Machine::new(cfg))
+        });
+        let changer = Workstation::disc_changer(&*machine).expect("a disc changer");
+        let id = crate::topology::drive_id(MachineProfile::Indigo2Ip22, "hpc3/c1/t4").unwrap();
+        assert_eq!(changer.disc_status().iter().map(|d| d.0).collect::<Vec<_>>(), [id]);
+        let iso = dir.join("a.iso");
+        std::fs::write(&iso, vec![0u8; 2048]).unwrap();
+        let path = iso.to_string_lossy().into_owned();
+        assert_eq!(changer.load_disc(id, path.clone()), Ok(path));
+        assert!(changer.load_disc(4, "x.iso".into()).is_err(), "controller 0 has no id 4");
+    }
+
+    /// The second controller is `dks1` to IRIX, so its drive's remount names it.
+    #[test]
+    fn remount_names_the_drives_controller() {
+        let cmd = |drive| Machine::irix_cdrom_remount_command(drive);
+        assert!(cmd(4).contains("dks0d4s7") && cmd(4).contains("dks0d4vol"));
+        assert!(cmd(20).contains("dks1d4s7") && cmd(20).contains("dks1d4vol"));
+    }
+}
+
+#[cfg(test)]
+mod gr2_checkpoint_tests {
+    use super::*;
+    use crate::config::{GraphicsBoard, MachineProfile};
+    use crate::dev::gr2::re3::{
+        FB_W, IR_FLAT, REG_FUNC, REG_IR, REG_NUMPIX, REG_PIXMASK, REG_R, REG_XMAX, REG_YMAX,
+        REG_YX, ROP_COPY,
+    };
+    use crate::dev::gr2::{Gr2, GR2_BASE};
+    use crate::traits::{BusDevice, Resettable, BUS_BUSY};
+    use std::path::Path;
+
+    fn config(dir: &Path, board: GraphicsBoard) -> MachineConfig {
+        let mut cfg = crate::display_stop_tests::config(dir, MachineProfile::Indigo2Ip22, Some(board));
+        cfg.headless = true;
+        cfg
+    }
+
+    fn re3_reg(reg: usize) -> u32 {
+        if reg < 0x20 { 0x6c200 + reg as u32 * 4 } else { 0x6c280 + (reg as u32 - 0x20) * 4 }
+    }
+
+    fn write(g: &Gr2, reg: usize, value: u32) {
+        while g.write32(GR2_BASE + re3_reg(reg) as u64, value) == BUS_BUSY {
+            std::hint::spin_loop();
+        }
+    }
+
+    fn draw_test_pixel(g: &Gr2, value: u32) {
+        g.start();
+        for (reg, data) in [
+            (REG_FUNC, ROP_COPY),
+            (REG_PIXMASK, 0x00ff_ffff),
+            (REG_XMAX, 1279),
+            (REG_YMAX, 1023),
+            (REG_R, value << 11),
+            (REG_YX, (20 << 12) | 30),
+            (REG_NUMPIX, 1),
+            (REG_IR, IR_FLAT),
+        ] {
+            write(g, reg, data);
+        }
+        g.wait_idle();
+        assert_eq!(g.vram()[20 * FB_W + 30], value);
+        g.stop();
+    }
+
+    #[test]
+    fn gr2_live_and_captured_checkpoints_restore_complete_state() {
+        crate::display_stop_tests::big_stack(|| {
+            let dir = crate::display_stop_tests::scratch("gr2-memory-checkpoints");
+            let mut machine = Box::new(Machine::new(config(&dir, GraphicsBoard::Xz)));
+            let gr2 = machine.get_gr2().unwrap();
+            draw_test_pixel(&gr2, 0x31);
+
+            let live = machine.capture_live_checkpoint();
+            gr2.power_on();
+            assert_eq!(gr2.vram()[20 * FB_W + 30], 0);
+            machine.restore_live_checkpoint(&live).unwrap();
+            assert_eq!(gr2.vram()[20 * FB_W + 30], 0x31);
+            machine.stop();
+
+            draw_test_pixel(&gr2, 0x52);
+            machine.stop();
+            let image = machine.capture_image().unwrap();
+            gr2.power_on();
+            assert_eq!(gr2.vram()[20 * FB_W + 30], 0);
+            machine.apply_image(&image).unwrap();
+            assert_eq!(gr2.vram()[20 * FB_W + 30], 0x52);
+            machine.stop();
+
+            let mut missing = machine.capture_live_checkpoint();
+            missing.boards.clear();
+            assert!(machine
+                .restore_live_checkpoint(&missing)
+                .unwrap_err()
+                .contains("no state for the configured GR2 board"));
+            machine.stop();
+        });
+    }
+
+    /// A rollback puts back the image the restore read, and a snapshot of another machine
+    /// is refused before the running machine is touched.
+    #[test]
+    fn rollback_keeps_the_read_image_and_a_refused_load_leaves_the_machine_alone() {
+        crate::display_stop_tests::big_stack(|| {
+            let dir = crate::display_stop_tests::scratch("indy-rollback");
+            let saves = dir.join("saves");
+            let mut machine = Box::new(Machine::new(config(&dir, GraphicsBoard::Xz)));
+            let gr2 = machine.get_gr2().unwrap();
+            draw_test_pixel(&gr2, 0x31);
+            crate::snapshot::save_in(&mut *machine, &saves, "s").unwrap();
+            crate::snapshot::ci_restore(&mut *machine, &saves, "s").unwrap();
+            machine.stop();
+            std::fs::remove_file(saves.join("s/snapshot.toml")).unwrap();
+            draw_test_pixel(&gr2, 0x52);
+            crate::snapshot::ci_rollback(&mut *machine, &saves).unwrap();
+            machine.stop();
+            assert_eq!(gr2.vram()[20 * FB_W + 30], 0x31);
+
+            crate::snapshot::save_in(&mut *machine, &saves, "other").unwrap();
+            machine.stop();
+            let path = saves.join("other/snapshot.toml");
+            std::fs::write(&path, std::fs::read_to_string(&path).unwrap() + "machine = \"o2_ip32\"\n").unwrap();
+            draw_test_pixel(&gr2, 0x66);
+            let e = crate::snapshot::load_in(&mut *machine, &saves, "other").unwrap_err();
+            assert!(e.contains("another machine"), "{e}");
+            assert_eq!(gr2.vram()[20 * FB_W + 30], 0x66, "the machine is as it was");
+            machine.stop();
+        });
+    }
+
+    #[test]
+    fn gr2_disk_snapshot_round_trip_and_board_mismatches() {
+        const CHILD: &str = "IRIS_GR2_M15_DISK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Not under the working directory: a relocated target dir leaves no `target/` there.
+            let path = crate::test_temp::TempPath::dir("gr2-m15-disk");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(&*path)
+                .env(CHILD, &*path)
+                .args([
+                    "--exact",
+                    "machine::gr2_checkpoint_tests::gr2_disk_snapshot_round_trip_and_board_mismatches",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "GR2 disk snapshot child failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        crate::display_stop_tests::big_stack(|| {
+            let path = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+            // The temp dir may sit behind a symlink (macOS /var), so compare resolved paths.
+            assert_eq!(std::env::current_dir().unwrap().canonicalize().unwrap(), path.canonicalize().unwrap());
+
+            let mut xz = Box::new(Machine::new(config(&path, GraphicsBoard::Xz)));
+            let gr2 = xz.get_gr2().unwrap();
+            draw_test_pixel(&gr2, 0x73);
+            xz.save_snapshot("gr2-m15").unwrap();
+            xz.stop();
+            gr2.power_on();
+            assert_eq!(gr2.vram()[20 * FB_W + 30], 0);
+            xz.load_snapshot_paused("gr2-m15").unwrap();
+            assert_eq!(gr2.vram()[20 * FB_W + 30], 0x73);
+            xz.stop();
+
+            let mut extreme = Box::new(Machine::new(config(&path, GraphicsBoard::Extreme)));
+            assert!(extreme
+                .load_snapshot_paused("gr2-m15")
+                .unwrap_err()
+                .contains("running board"));
+            extreme.stop();
+
+            let mut cfg = config(&path, GraphicsBoard::Xz);
+            cfg.set_graphics(None);
+            let mut bare = Box::new(Machine::new(cfg));
+            assert!(bare
+                .load_snapshot_paused("gr2-m15")
+                .unwrap_err()
+                .contains("machine has no GR2 board"));
+            bare.stop();
+        });
+    }
+}
+
+/// virtio-serial on the Indy and Indigo2: the device answers in its GIO
+/// expansion slot, through the real physical map.
+#[cfg(test)]
+mod virtio_tests {
+    use super::*;
+    use crate::config::MachineProfile;
+    use crate::dev::virtio::mmio::{MAGIC, REG_DEVICE_ID, REG_MAGIC};
+
+    /// A `[[devices]]` entry from its TOML text.
+    fn card(text: &str) -> crate::devices::ConfiguredDevice {
+        crate::devices::ConfiguredDevice::from_table(toml::from_str(text).unwrap()).unwrap()
+    }
+
+    fn probe(profile: MachineProfile, slot: &'static str, base: u64) {
+        let nv = crate::test_temp::TempPath::dir("virtio-nv");
+        let nv_dir = nv.to_path_buf();
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let mut cfg = MachineConfig::default();
+                crate::test_temp::nvram_in(&mut cfg, &nv_dir);
+                cfg.devices.clear();
+                cfg.headless = true;
+                cfg.machine.profile = profile;
+                if profile == MachineProfile::Indigo2Ip28 {
+                    cfg.machine.cpu = Some("r10000".into());
+                    cfg.banks = [512, 512, 0, 0, 0, 0, 0, 0];
+                    cfg.set_graphics(Some(crate::devices::BoardConfig::new(crate::config::GraphicsBoard::SolidImpact)));
+                }
+                // One unconnected port: no sockets in a unit test.
+                cfg.devices.push(card(&format!("type = \"virtio_serial\"\nat = \"{slot}\"\n[[port]]")));
+                let m = Machine::new(cfg);
+                let phys = &m.board.phys;
+                assert_eq!(phys.read32(base + REG_MAGIC).data, MAGIC, "{profile:?} {slot:?}");
+                assert_eq!(phys.read32(base + REG_DEVICE_ID).data, 3);
+                // The window is 64 KB: past it the slot is empty again.
+                assert_ne!(phys.read32(base + 0x1_0000 + REG_MAGIC).data, MAGIC);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// The Indy keeps a virtio-serial device's state in a snapshot, and refuses one with a virtio-9p share.
+    #[test]
+    fn an_indy_snapshot_keeps_virtio_serial_and_refuses_9p() {
+        crate::display_stop_tests::big_stack(|| {
+            let dir = crate::display_stop_tests::scratch("indy-virtio");
+            let saves = dir.join("saves");
+            let cfg = |extra: String| {
+                let mut cfg = crate::display_stop_tests::config(&dir, MachineProfile::IndyIp24, Some(crate::config::GraphicsBoard::Newport));
+                cfg.devices.push(card(&extra));
+                cfg
+            };
+            let mut m = Box::new(Machine::new(cfg("type = \"virtio_serial\"\nat = \"exp1\"\n[[port]]".into())));
+            crate::snapshot::save_in(&mut *m, &saves, "v").unwrap();
+            assert!(saves.join("v/gio1.bin").exists(), "the device's state is in the snapshot");
+            crate::snapshot::load_in(&mut *m, &saves, "v").unwrap();
+            m.stop();
+            drop(m);
+            // virtio-9p is refused at config time on Windows, so it cannot be built there.
+            #[cfg(unix)]
+            {
+                let share = format!("type = \"virtio_9p\"\nat = \"exp0\"\npath = {:?}\ntag = \"share\"", dir.to_str().unwrap());
+                let nine_p = Box::new(Machine::new(cfg(share)));
+                assert!(nine_p.snapshot_refusal().unwrap().contains("virtio-9p"));
             }
-            "save" => {
-                let name = args.first().ok_or_else(|| "Usage: save <name>".to_string())?;
-                let _ = writeln!(writer, "Saving snapshot '{}'...", name);
-                self.with_machine(|m| m.save_snapshot(name))
-            }
-            "load" => {
-                let name = args.first().ok_or_else(|| "Usage: load <name>".to_string())?;
-                let _ = writeln!(writer, "Loading snapshot '{}'...", name);
-                self.with_machine(|m| m.load_snapshot(name))
-            }
-            #[cfg(all(feature = "jitv2", feature = "developer"))]
-            "jitcheck" => {
-                let n: u64 = args.first()
-                    .and_then(|s| s.parse().ok())
-                    .ok_or("Usage: jitcheck <n> [skip]".to_string())?;
-                let skip: u64 = args.get(1)
-                    .map(|s| s.parse().map_err(|_| "Usage: jitcheck <n> [skip]".to_string()))
-                    .transpose()?
-                    .unwrap_or(0);
-                let _ = writeln!(writer, "jitcheck: capturing live state, running {} instructions interpreter-only then with real JIT dispatch (skipping first {} divergence(s))...", n, skip);
-                self.with_machine(|m| {
-                    let report = crate::validate::validate_jit_determinism(m, n, skip)
-                        .map_err(|e| format!("jitcheck failed: {}", e))?;
-                    for (i, d) in report.skipped.iter().enumerate() {
-                        let _ = writeln!(writer, "jitcheck: SKIPPED divergence #{} at instruction {} of {} (pc={:#018x}), reconverged and continued", i + 1, d.instruction, n, d.replay_pc);
-                        for (field, a, b) in &d.diffs {
-                            let _ = writeln!(writer, "  {}: interp={} jit={}", field, a, b);
+        });
+    }
+
+    /// IRIX looks for a second Newport only at 0x1F4F0000 (expansion slot 0)
+    /// and, on an Indy, listens on that slot's one interrupt pin.
+    #[test]
+    fn the_second_head_is_where_irix_looks_for_it() {
+        use crate::dev::ioc::{map_regs, IOC_BASE, IOC_INT3_MAP_STAT};
+        let nv = crate::test_temp::TempPath::dir("head1-nv");
+        let nv_dir = nv.to_path_buf();
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let mut cfg = MachineConfig::default();
+                crate::test_temp::nvram_in(&mut cfg, &nv_dir);
+                cfg.devices.clear();
+                cfg.machine.profile = MachineProfile::IndyIp24;
+                cfg.set_dual_head(true);
+                let m = Machine::new(cfg);
+                let sys_id = m.board.phys.read32((IOC_BASE + crate::dev::ioc::IOC_SYS_ID) as u64).data;
+                assert!((sys_id >> 1) & 0xF >= 4, "a baseboard revision that takes a second board");
+                let phys = &m.board.phys;
+                let pin = || phys.read32((IOC_BASE + IOC_INT3_MAP_STAT) as u64).data as u8;
+                let head = m.get_rex3_head1().unwrap();
+                let retrace = head.vblank_cb.lock().clone().unwrap();
+                let fifo = head.fifo_full_cb.lock().clone().unwrap();
+                assert_eq!(pin() & (map_regs::GIO_EXP0 | map_regs::GIO_EXP1), 0);
+                retrace.set(true);
+                fifo.set(true);
+                retrace.set(false);
+                assert_eq!(pin() & (map_regs::GIO_EXP0 | map_regs::GIO_EXP1), map_regs::GIO_EXP0,
+                    "the FIFO still holds the slot's pin");
+                fifo.set(false);
+                assert_eq!(pin() & map_regs::GIO_EXP0, 0);
+
+                // Reading STATUS at the address IRIX probes reaches this board:
+                // it reports the retrace and lets go of the pin.
+                use crate::dev::ng1::rex3::{REX3_STATUS, STATUS_VRINT};
+                head.config.status.fetch_or(STATUS_VRINT, std::sync::atomic::Ordering::Relaxed);
+                retrace.set(true);
+                let status = phys.read32(0x1F4F_0000u64 + REX3_STATUS as u64).data;
+                assert_ne!(status & STATUS_VRINT, 0);
+                assert_eq!(pin() & map_regs::GIO_EXP0, 0);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// With two Newport heads a command names the head by its slot, and a bare one is the first.
+    #[cfg(feature = "gputrace")]
+    #[test]
+    fn a_rex_trace_starts_on_the_head_in_the_slot_it_names() {
+        let nv = crate::test_temp::TempPath::dir("head-trace");
+        let nv_dir = nv.to_path_buf();
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let mut cfg = MachineConfig::default();
+                crate::test_temp::nvram_in(&mut cfg, &nv_dir);
+                cfg.devices.clear();
+                cfg.machine.profile = MachineProfile::IndyIp24;
+                cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::Newport)));
+                cfg.set_dual_head(true);
+                let m = Machine::new(cfg);
+                let run = |line: &str| m.monitor().run_line(line).unwrap();
+                run(&format!("rex gio0 trace {}", nv_dir.join("trace.txt").display()));
+                assert!(run("rex trace off").contains("not active"), "the first head");
+                assert!(run("rex gio0 trace off").contains("closed"), "the second head");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// An Indigo2's board in logical slot 0 takes a second Newport in slot 1 whatever it is (007-9206-003, table 3-1,
+    /// for an Extreme and an XL); an Indy's does not.
+    #[test]
+    fn an_indigo2_takes_a_second_newport_beside_any_board() {
+        let nv = crate::test_temp::TempPath::dir("indigo2-heads");
+        let nv_dir = nv.to_path_buf();
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                for (profile, board) in [(MachineProfile::Indigo2Ip22, GraphicsBoard::Extreme), (MachineProfile::Indigo2Ip28, GraphicsBoard::SolidImpact)] {
+                    let mut cfg = MachineConfig::default();
+                    crate::test_temp::nvram_in(&mut cfg, &nv_dir);
+                    cfg.devices.clear();
+                    cfg.machine.profile = profile;
+                    cfg.set_graphics(Some(crate::devices::BoardConfig::new(board)));
+                    cfg.set_dual_head(true);
+                    cfg.validate().unwrap();
+                    let m = Machine::new(cfg);
+                    let heads: Vec<_> = (0..3).map(|n| m.display(n)).collect();
+                    assert!(heads[0].is_some() && heads[1].is_some() && heads[2].is_none(), "{board}");
+                }
+                let mut cfg = MachineConfig::default();
+                cfg.machine.profile = MachineProfile::IndyIp24;
+                cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::Xz)));
+                cfg.set_dual_head(true);
+                assert!(cfg.validate().unwrap_err().contains("Indy's second Newport head"));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// A second IMPACT answers in expansion slot 0 beside any board, on its own interrupt bits and snapshot state, and an Indy
+    /// has no slot for one.
+    #[test]
+    fn an_indigo2_takes_a_second_impact_in_the_second_graphics_slot() {
+        use crate::dev::ioc::ext_io_regs::{S0_IRQ_1, S0_RETRACE, SG_IRQ_1, SG_RETRACE};
+        use crate::dev::ioc::IocInterrupt::{GioS0Retrace, GioSgRetrace};
+        use crate::dev::mgras::{GIO_ID, MGRAS_SLOT_EXP0_BASE};
+        let nv = crate::test_temp::TempPath::dir("indigo2-impact-head");
+        let nv_dir = nv.to_path_buf();
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                for (profile, first, second) in [
+                    (MachineProfile::Indigo2Ip22, GraphicsBoard::Extreme, GraphicsBoard::SolidImpact),
+                    (MachineProfile::Indigo2Ip28, GraphicsBoard::SolidImpact, GraphicsBoard::HighImpact),
+                ] {
+                    let mut cfg = MachineConfig::default();
+                    crate::test_temp::nvram_in(&mut cfg, &nv_dir);
+                    cfg.devices.clear();
+                    cfg.machine.profile = profile;
+                    cfg.set_graphics(Some(crate::devices::BoardConfig::new(first)));
+                    cfg.devices.push(crate::devices::ConfiguredDevice::new("gio0", crate::devices::DeviceModel::Board(crate::devices::BoardConfig::new(second))));
+                    cfg.validate().unwrap();
+                    assert!(cfg.has_second_head());
+                    cfg.set_dual_head(true);
+                    assert!(cfg.devices.iter().any(|d| matches!(&d.device, crate::devices::DeviceModel::Board(b) if b.model == second)), "a head is kept");
+                    let m = Machine::new(cfg);
+                    let heads: Vec<_> = (0..3).map(|n| m.display(n)).collect();
+                    assert!(heads[0].is_some() && heads[1].is_some() && heads[2].is_none(), "{first}");
+                    assert!(!Arc::ptr_eq(heads[0].as_ref().unwrap(), heads[1].as_ref().unwrap()));
+                    assert!(m.get_rex3_head1().is_none());
+
+                    // The board answers in its slot, decodes the same 1 MB there and nothing mirrors above it.
+                    let phys = &m.board.phys;
+                    assert_eq!(phys.read32(MGRAS_SLOT_EXP0_BASE as u64).data, GIO_ID);
+                    assert_eq!(phys.read32(MGRAS_SLOT_EXP0_BASE as u64 + 0x10_0000).data, 0, "no mirror above 1 MB");
+                    assert_eq!(phys.read32(0x1F00_0000).data == GIO_ID, first != GraphicsBoard::Extreme);
+
+                    // Its general interrupt reaches the slot's pending bit and not the graphics slot's.
+                    let ext = || phys.read32((crate::dev::ioc::IOC_BASE + crate::dev::ioc::IOC_EXT_IO) as u64).data as u16;
+                    assert_eq!(ext() & (S0_IRQ_1 | SG_IRQ_1), S0_IRQ_1 | SG_IRQ_1);
+                    const ENABLE_SET: u64 = 0x5_0018;
+                    const SET_FLAGS: u64 = 0x7_0008;
+                    const CLEAR_FLAGS: u64 = 0x7_000C;
+                    const FLAG_DONE: u32 = 1 << 16;
+                    let base = MGRAS_SLOT_EXP0_BASE as u64;
+                    assert_eq!(phys.write32(base + ENABLE_SET, FLAG_DONE), crate::traits::BUS_OK);
+                    assert_eq!(phys.write32(base + SET_FLAGS, FLAG_DONE), crate::traits::BUS_OK);
+                    assert_eq!(ext() & (S0_IRQ_1 | SG_IRQ_1), SG_IRQ_1, "slot 0's bit is low");
+                    assert_eq!(phys.write32(base + CLEAR_FLAGS, FLAG_DONE), crate::traits::BUS_OK);
+                    assert_eq!(ext() & (S0_IRQ_1 | SG_IRQ_1), S0_IRQ_1 | SG_IRQ_1);
+
+                    // PORT_CONFIG bit 4 clears slot 0's retrace latch and leaves the graphics slot's.
+                    m.hpc3().ioc().set_interrupt(GioSgRetrace, true);
+                    m.hpc3().ioc().set_interrupt(GioS0Retrace, true);
+                    assert_eq!(ext() & (S0_RETRACE | SG_RETRACE), 0);
+                    assert_eq!(phys.write8(0x1FBD_901F, 0x1F & !0x10), crate::traits::BUS_OK);
+                    assert_eq!(ext() & (S0_RETRACE | SG_RETRACE), S0_RETRACE);
+
+                    // Each board saves and restores under its own slot.
+                    let mut m = m;
+                    let (reg, saves) = (0x4_0010, nv_dir.join("saves"));
+                    let both = |m: &Machine, v: [u32; 2]| {
+                        for (base, v) in [(0x1F00_0000u64, v[0]), (base, v[1])] {
+                            if m.board.phys.read32(base).data == GIO_ID { m.board.phys.write32(base + reg, v); }
                         }
-                    }
-                    let next_divergence_number = report.skipped.len() + 1;
-                    match &report.stopped_at {
-                        None => {
-                            let _ = writeln!(writer, "jitcheck: no further divergence across {} instructions", n);
-                            let _ = writeln!(writer, "jitcheck: CPU left stopped (peripherals still running) with the replay (JIT-dispatch) pass's final state loaded — 'start' to resume the CPU");
-                        }
-                        Some(d) => {
-                            let _ = writeln!(writer, "jitcheck: DIVERGED (divergence #{}) at instruction {} of {} (pc={:#018x})", next_divergence_number, d.instruction, n, d.replay_pc);
-                            for (field, a, b) in &d.diffs {
-                                let _ = writeln!(writer, "  {}: interp={} jit={}", field, a, b);
-                            }
-                            let _ = writeln!(writer, "jitcheck: rerun with skip={} to reconverge past this one too", next_divergence_number);
-                            let _ = writeln!(writer, "jitcheck: stopped immediately at the divergence — CPU left stopped exactly as the JIT-dispatch pass left it (peripherals still running, console stays live) — 'start' to resume the CPU");
-                        }
-                    }
-                    Ok(())
-                })
-            }
-            _ => Err(format!("Unknown command: {}", cmd)),
+                    };
+                    both(&m, [0x11_1222, 0x33_3444]);
+                    crate::snapshot::save_in(&mut m, &saves, "x").unwrap();
+                    both(&m, [0xaa_aaaa, 0xbb_bbbb]);
+                    crate::snapshot::load_in(&mut m, &saves, "x").unwrap();
+                    assert_eq!(m.board.phys.read32(base + reg).data, 0x33_3444, "{first}: the second board's own state");
+                }
+                let indy = "[machine]\nprofile = \"indy_ip24\"\n[[devices]]\ntype = \"impact\"\nmodel = \"solid\"\nat = \"gio0\"\n";
+                let e = MachineConfig::from_toml_str(indy).unwrap().validate().unwrap_err();
+                assert!(e.contains("gio0 does not take the impact") && e.contains("an Indy's GIO slots do not take one"), "{e}");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn indy_slot_exp1() {
+        probe(MachineProfile::IndyIp24, "gio1", 0x1F60_0000);
+    }
+
+    #[test]
+    fn indy_slot_exp0() {
+        probe(MachineProfile::IndyIp24, "gio0", 0x1F40_0000);
+    }
+
+    #[test]
+    fn ip28_slot_exp1() {
+        probe(MachineProfile::Indigo2Ip28, "gio1", 0x1F60_0000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ip28_has_both_devices_in_their_slots() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let mut cfg = MachineConfig::default();
+                cfg.devices.clear();
+                cfg.headless = true;
+                cfg.machine.profile = MachineProfile::Indigo2Ip28;
+                cfg.machine.cpu = Some("r10000".into());
+                cfg.banks = [512, 512, 0, 0, 0, 0, 0, 0];
+                cfg.set_graphics(Some(crate::devices::BoardConfig::new(crate::config::GraphicsBoard::SolidImpact)));
+                cfg.devices.push(card("type = \"virtio_serial\"\nat = \"gio1\"\n[[port]]"));
+                cfg.devices.push(card(&format!("type = \"virtio_9p\"\nat = \"gio0\"\npath = {:?}", std::env::temp_dir().display().to_string())));
+                assert_eq!(cfg.validate(), Ok(()));
+                let m = Machine::new(cfg);
+                let phys = &m.board.phys;
+                assert_eq!(phys.read32(0x1F40_0000 + REG_DEVICE_ID).data, 9);
+                assert_eq!(phys.read32(0x1F60_0000 + REG_DEVICE_ID).data, 3);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_slot_holds_one_device() {
+        let mut cfg = MachineConfig::default();
+        cfg.machine.profile = MachineProfile::Indigo2Ip28;
+        cfg.devices.push(card("type = \"virtio_serial\"\nat = \"gio1\""));
+        cfg.devices.push(card("type = \"virtio_9p\"\nat = \"gio1\"\npath = \"/tmp\""));
+        assert!(cfg.validate().unwrap_err().contains("gio1 is taken by the virtio_serial"));
+    }
+
+    /// On the Octane the virtio devices take the Bridge's extra slots, 7 then 5.
+    #[test]
+    fn octane_virtio_takes_the_bridge_extra_rows() {
+        let places = |text: &str| {
+            let mut cfg = MachineConfig::from_toml_str(&format!("devices = []\n[machine]\nprofile = \"octane_ip30\"\n{text}")).unwrap();
+            cfg.resolve_slots()?;
+            let p = crate::topology::DevicePlacement::new(&cfg)?;
+            Ok::<_, String>((0..cfg.devices.len()).filter_map(|i| Some(p.at(i)?.to_string())).collect::<Vec<_>>())
+        };
+        let both = "[virtio_serial]\nenabled = true\n[virtio_9p]\nenabled = true\npath = \"/tmp\"\n";
+        assert_eq!(places(both).unwrap(), ["xio15/pci0/7", "xio15/pci0/5"]);
+    }
+}
+
+#[cfg(test)]
+mod headless_tests {
+    use super::*;
+    use crate::display_stop_tests::{big_stack, scratch};
+
+    fn build(dir: &std::path::Path, profile: MachineProfile) -> Box<Machine> {
+        let nv = dir.to_path_buf();
+        big_stack(move || {
+            let mut cfg = crate::bench_runner::bench_config([16, 0, 0, 0], &parts::R4400_150);
+            crate::test_temp::nvram_in(&mut cfg, &nv);
+            cfg.machine.profile = profile;
+            cfg.headless = true;
+            cfg.set_graphics(Some(crate::devices::BoardConfig::default()));
+            Box::new(Machine::new(cfg))
+        })
+    }
+
+    #[test]
+    fn headless_keeps_the_newport() {
+        for (profile, name) in [(MachineProfile::IndyIp24, "headless-indy"), (MachineProfile::Indigo2Ip22, "headless-indigo2")] {
+            let dir = scratch(name);
+            assert!(build(&dir, profile).board.rex3.is_some(), "{profile:?}");
         }
     }
 }

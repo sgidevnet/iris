@@ -1,5 +1,8 @@
 # App Store review response — IRIS
 
+> **Note:** `docs/appstore-review-notes.txt` was never committed to this repository;
+> the text below is what remains here.
+>
 > **Paste-ready version → `docs/appstore-review-notes.txt`** (3,915 chars, under
 > the field's 4,000 limit). Copy it verbatim into **App Review Information →
 > Notes** in App Store Connect; leave the **App Sandbox Information** section
@@ -60,7 +63,7 @@ nm -u target/release/iris-gui | grep CGSSetWindowBackgroundBlurRadius   # → no
 ```
 
 (`_CGShieldingWindowLevel` remains; it is a public CoreGraphics API and was not
-flagged.) See `rules/macos/appstore-private-api.md`.
+flagged.) See `clanker/macos/appstore-private-api.md`.
 
 A new binary is required for this fix, so we also strengthened the two
 entitlements below with visible, testable functionality rather than removing

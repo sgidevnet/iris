@@ -10,18 +10,12 @@ scale    = 1
 [machine]
 profile = "indy_ip24"
 
-[jit]
-enabled         = true
-probe           = 500
-probe_min       = 100
-max_tier        = 1
-compile_stores  = false
-gui_gl_capture  = false
-
 [perf]
 thread_affinity = false
 
-[audio]
+[[devices]]
+type      = "audio"
+at        = "audio"
 prebuf_ms = 40
 
 [scsi.1]

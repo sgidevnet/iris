@@ -2,14 +2,14 @@
 name = "iris-gui"
 version = "0.1.0"
 edition = "2021"
-description = "SGI Indy (MIPS R4400) emulator"
+description = "SGI workstation and server emulator"
 license = "BSD-3-Clause"
 
 [package.metadata.deb]
 maintainer = "Dani Sarfati <dani@funkervogt.com>"
 copyright = "2025 Dani Sarfati"
 license-file = "../LICENSE"
-extended-description = "IRIS emulates an SGI Indy workstation (MIPS R4400) and boots IRIX 6.5 and 5.3 to a usable system with shell, networking, and X11."
+extended-description = "IRIS emulates SGI Indy, Indigo2, O2, Octane, Origin, Onyx, Fuel and Tezro systems with runtime-selectable MIPS processors. It runs IRIX 6.5 and 5.3 with networking and graphical or serial consoles, depending on the machine."
 # `$auto` runs dpkg-shlibdeps, which resolves the pcap variant's libpcap link to
 # the correctly-versioned package name for the build's distro — including the
 # Ubuntu 24.04 `t64` rename (libpcap0.8 -> libpcap0.8t64). That's why we DON'T
@@ -52,58 +52,47 @@ assets = [
 ]
 
 [features]
-# Pre-compiled / distributed build. Hides developer-only affordances that don't
-# make sense for users running an official binary — currently the iris.toml
-# import/export menu items (the GUI's gui.json machine store is the system of
-# record; iris.toml is only useful alongside the standalone `iris` CLI, i.e. a
-# source checkout). Set by the Release and App Store workflows. A no-op for
-# source builds, where the iris.toml workflow stays available.
-bundled = []
-# Mac App Store distribution build. Implies `bundled`, and additionally hides
-# the CI/Automation config tab (the iris-ci socket is a developer automation
-# feature unusable in the sandbox). Set by .github/workflows/appstore.yml.
-appstore = ["bundled"]
+# Distributed build. Hides source-checkout tools such as premiere preparation.
+# Machine TOML storage is shared by source, Release, and App Store builds.
+bundled = ["iris-gui-core/bundled"]
 # PCAP bridged networking. Off by default because it adds a hard build-time
 # dependency on a pcap library (libpcap headers on Unix, a WinPcap-compatible
 # `wpcap` SDK on Windows). When enabled, the Network tab can enumerate host
 # interfaces in a dropdown and the in-process VM can actually bridge onto them.
 # Build with: cargo build -p iris-gui --features pcap
 pcap = ["iris/pcap"]
-# DaynaPort SCSI/Link target — Ethernet over the SCSI bus, selectable per SCSI
-# id on the Disks tab. Off by default: it is only useful with a guest driver
-# (IRIX: github.com/techomancer/irixdayna), and without one the device just sits
-# on the bus. The Disks tab still shows the option in a build without it, with a
-# "rebuild with --features daynaport" warning, so a config stays editable.
-# Build with: cargo build -p iris-gui --features daynaport
-daynaport = ["iris/daynaport"]
-# Emulate an R5000 CPU instead of the default R4400 (compile-time: the cache
-# model differs deeply). Surfaced read-only on the Memory tab via
-# iris::build_features::CPU. Build with: cargo build -p iris-gui --features r5k
-r5k = ["iris/r5k"]
 # YouTube / max in-process perf: lightning (no GDB hot-path) + idle-pause on the
 # embedded iris core. Build with: cargo build -p iris-gui --release --features premiere
 premiere = ["iris/lightning", "iris/idle-pause"]
-# v1 MIPS JIT, then armed at runtime with IRIS_JIT=1. Off by default, so the
-# Debug tab's JIT section is inert unless you build with this.
-# Build with: cargo build -p iris-gui --features jit
-jit = ["iris/jit"]
-# N64 development board (Ultra64) — GIO slot 0 + POSIX shm bridge to an external
-# gopher64. Gates both the core device and this crate's toggle/help window (the
-# `ultra64` field on iris's Config only exists with the core feature on).
-# Build with: cargo build -p iris-gui --features ultra64
-ultra64 = ["iris/ultra64"]
+# Host services for IRIX programs over private syscalls 3000-3009
+# (`iris-hostcall`) — no per-machine config, a guest either gets the trap or
+# doesn't. Build with: cargo build -p iris-gui --features hostcall
+hostcall = ["iris/hostcall"]
+# Host OpenGL for IRIX programs (`iris-hostgl`), replaying the guest's GL
+# command stream on the host GPU; implies hostcall. macOS (CGL) and Linux (EGL)
+# have backends — elsewhere this builds but registers nothing, and the guest's
+# replacement libGL (github.com/atomchild411/iris-guest-tools) reports host
+# GL as unavailable. Build with: cargo build -p iris-gui --features hostgl
+hostgl = ["hostcall", "iris/hostgl"]
+# Perfetto trace recording (src/perfetto/, docs/perfetto.md): the Debug tab
+# gains Start/Stop for a .pftrace to open at ui.perfetto.dev.
+# Build with: cargo build -p iris-gui --features perfetto
+perfetto = ["iris/perfetto"]
+# Opt-in Newport framebuffer damage tracking and partial GL uploads.
+rex-dirty-upload = ["iris/rex-dirty-upload"]
+# Experimental GPU-authoritative raster backends in the embedded core.
+wgpu = ["iris/wgpu", "iris-gui-core/wgpu"]
 
 [dependencies]
-# Group A (additive) features are always on for iris-gui so the user can enable
-# them at runtime via the config UI: chd (.chd disk paths), camera (vino source),
-# rex-jit (REX3 draw-shader compiler). They add code paths and native deps but no
-# runtime cost when unused. `jit` and `ultra64` used to be here too; they are now
-# opt-in passthrough features (above), since neither is usable without extra
-# setup — IRIS_JIT=1 for the one, an external gopher64 for the other.
-iris = { path = "..", features = ["chd", "camera", "rex-jit"] }
-eframe = { version = "0.35", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
-egui = "0.35"
-crossbeam-channel = "0.5"
+# The GUI always enables the graphics JITs (`gpujit`: REX3 draw shaders and
+# IMPACT raster pipelines). CHD, camera, DaynaPort, and Ultra64 device support are
+# unconditional in the core and selected at runtime; Ultra64 requires an
+# external gopher64 bridge peer.
+iris = { path = "..", features = ["gpujit"] }
+# The toolkit-free model and controllers every shell shares.
+iris-gui-core = { path = "core" }
+eframe = { version = "0.36", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui = "0.36"
 parking_lot = "0.12"
 # Match iris's winit version — Ps2Controller::push_kb takes
 # winit::keyboard::KeyCode.
@@ -118,20 +107,13 @@ toml = "1"
 dirs = "6"
 log = "0.4"
 env_logger = "0.11"
-# Read the host's own interface addresses (Networking tab: first-free subnet
-# presets + overlap warnings). Reads addresses via getifaddrs — no entitlement,
-# and it does not trigger the macOS 15 Local Network prompt (that's for talking
-# *to* LAN peers, not enumerating your own NICs).
-if-addrs = "0.15"
 
-# macOS App Sandbox: NSURL security-scoped bookmarks let the App Store build
-# reopen user-selected disk images / PROMs / ISOs across launches. These crates
-# are already in the build graph (eframe/winit/rfd pull them in); we enable a
-# few extra type features and use them only under `feature = "appstore"`.
+# macOS: these crates are already in the build graph (eframe/winit/rfd pull
+# them in); a few extra type features for the host helpers (host.rs).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = [
-    "NSURL", "NSData", "NSError", "NSString", "NSArray",
+    "NSURL", "NSData", "NSError", "NSString", "NSArray", "NSPathUtilities",
 ] }
 
 [[bin]]
